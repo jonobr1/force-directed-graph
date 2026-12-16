@@ -584,6 +584,7 @@ declare module '@jonobr1/force-directed-graph' {
   // Structural so WebGL users can keep Three typings predating three/webgpu.
   export type GraphRenderer = WebGLRenderer | {
     readonly isWebGPURenderer: boolean;
+    hasInitialized(): boolean;
     init(): Promise<unknown>;
     domElement: HTMLCanvasElement | OffscreenCanvas;
   };

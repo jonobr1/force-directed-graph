@@ -5,7 +5,7 @@ import {
 
 const {
   Fn, attribute, cameraProjectionMatrix, ivec2, mix, modelViewMatrix,
-  positionGeometry, screenCoordinate, screenDPR, screenSize, smoothstep,
+  positionGeometry, screenDPR, smoothstep, viewportCoordinate, viewportSize,
   texture, textureLoad, uniform, uv, varying, vec2, vec3, vec4,
 } = TSL;
 
@@ -36,7 +36,7 @@ function diameter(u, view) {
 }
 
 function billboard(clip, pixels, visible) {
-  const offset = pixels.mul(2).div(screenSize).mul(clip.w);
+  const offset = pixels.mul(2).div(viewportSize).mul(clip.w);
   return visible.select(vec4(clip.xy.add(offset), clip.zw), vec4(0, 0, 2, 1));
 }
 
@@ -71,7 +71,7 @@ export function pointMaterial(graph, atlas) {
     // Zoom the requested pixel to fill a 1x1 float target. Return the local
     // position and one-based id together so both describe the picked frame.
     const pixel = clip.xy.mul(graph.hitSize).sub(graph.hitOffset.mul(clip.w));
-    const offset = corner.mul(diameter(u, view)).mul(2).mul(clip.w);
+    const offset = corner.mul(diameter(u, view)).mul(clip.w);
     const vertex = visible.select(vec4(pixel.add(offset), clip.zw), vec4(0, 0, 2, 1));
     const hit = material(vertex, Fn(() => {
       r.greaterThan(1).discard();
@@ -107,7 +107,7 @@ export function linkMaterial(graph) {
   const { u } = graph;
   const a = center(graph, attribute('source', 'vec3'));
   const b = center(graph, attribute('linkTarget', 'vec3'));
-  const toScreen = (clip) => clip.xy.div(clip.w).mul(0.5).add(0.5).mul(screenSize);
+  const toScreen = (clip) => clip.xy.div(clip.w).mul(0.5).add(0.5).mul(viewportSize);
   const start = toScreen(a.clip);
   const end = toScreen(b.clip);
   const delta = end.sub(start);
@@ -122,7 +122,8 @@ export function linkMaterial(graph) {
   const vertex = billboard(clip, offset, a.visible.and(b.visible));
 
   const result = material(vertex, Fn(() => {
-    const p = vec2(screenCoordinate.x, screenSize.y.sub(screenCoordinate.y)).sub(varying(start));
+    const local = vec2(viewportCoordinate.x, viewportSize.y.sub(viewportCoordinate.y));
+    const p = local.sub(varying(start));
     const along = p.dot(varying(dir));
     const across = p.dot(varying(normal)).abs();
     const len = varying(length);

@@ -59,8 +59,9 @@ renderer.setAnimationLoop((time) => {
 });
 ```
 
-Use the same Three version for all imports. WebGPU was tested with Three
-0.186.1. For browser import maps, keep `three` pointing to `three.module.js`,
+Use Three.js **0.180.0 or newer** and the same version for all imports.
+Bundlers resolve the lazy module's `three/webgpu` import even in WebGL-only
+applications. For browser import maps, keep `three` pointing to `three.module.js`,
 map `three/webgpu` to `three.webgpu.js`, and map `three/examples/` to the
 package's examples directory. When copying build files, keep `webgpu.mjs`
 next to the graph bundle. No additional packages are required.

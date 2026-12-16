@@ -74,7 +74,7 @@ export const ForceDirectedGraph = forwardRef(function ForceDirectedGraph({
       };
       // WebGPURenderer initializes asynchronously. An unmount (including
       // StrictMode replay) can happen before its animation loop starts.
-      if (renderer.isWebGPURenderer) {
+      if (renderer.isWebGPURenderer && !renderer.hasInitialized()) {
         state.initializing = renderer.init().then(() => {
           if (runtime.current === state) return renderer.setAnimationLoop(animate);
         }).catch((error) => {
@@ -88,6 +88,7 @@ export const ForceDirectedGraph = forwardRef(function ForceDirectedGraph({
       }
       setGraph(controller.graph);
     } catch (error) {
+      setGraph(null);
       callbacks.current.onError?.(error);
     }
 

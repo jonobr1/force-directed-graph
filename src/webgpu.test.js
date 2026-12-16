@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { PerspectiveCamera, RenderTarget, Vector2, WebGPURenderer } from 'three/webgpu';
+import { Group, PerspectiveCamera, RenderTarget, Vector2, WebGPURenderer } from 'three/webgpu';
 import { ForceDirectedGraph } from './index.js';
 
 const data = () => ({
@@ -16,6 +16,7 @@ beforeEach(() => {
   renderer = new WebGPURenderer({ forceWebGL: true });
   renderer.init = vi.fn().mockResolvedValue(renderer);
   renderer.render = vi.fn();
+  renderer.clear = vi.fn();
   renderer.backend.setScissorTest = vi.fn();
   renderer.readRenderTargetPixelsAsync = vi.fn();
   renderer.dispose = vi.fn();
@@ -91,6 +92,62 @@ describe('WebGPURenderer', () => {
     await expect(graph.intersectAsync(pointer, camera)).rejects.toThrow('render failed');
     expect(graph.points.material).toBe(material);
     expect(renderer.getRenderTarget()).toBeNull();
+  });
+
+  it('skips hidden nodes, graphs and wrapping Fiber groups before rendering', async () => {
+    const group = new Group();
+    group.add(graph);
+    await graph.set(data());
+    renderer.render.mockClear();
+    for (const object of [group, graph, graph.points]) {
+      object.visible = false;
+      expect(await graph.intersectAsync(new Vector2(), new PerspectiveCamera())).toBeNull();
+      object.visible = true;
+    }
+    expect(renderer.render).not.toHaveBeenCalled();
+    expect(renderer.readRenderTargetPixelsAsync).not.toHaveBeenCalled();
+  });
+
+  it('clears the hit target and uses physical viewport pixels without changing host state', async () => {
+    await graph.set(data());
+    renderer.autoClearColor = renderer.autoClearDepth = false;
+    renderer.setPixelRatio(2);
+    renderer.setViewport(20, 30, 160, 120);
+    const { webgpu } = graph.userData;
+    renderer.clear.mockImplementation(() => {
+      expect(renderer.getRenderTarget()).toBe(webgpu.hitTarget);
+      expect(renderer.getClearAlpha()).toBe(0);
+    });
+    renderer.readRenderTargetPixelsAsync.mockResolvedValue(new Float32Array(4));
+    await graph.intersectAsync(new Vector2(0.25, 0.5), new PerspectiveCamera());
+    expect(renderer.clear).toHaveBeenCalledWith(true, true, false);
+    expect(webgpu.hitSize.value.toArray()).toEqual([320, 240]);
+    expect(webgpu.hitOffset.value.toArray()).toEqual([-80, -120]);
+    expect(renderer.autoClear).toBe(true);
+    expect(renderer.autoClearColor).toBe(false);
+    expect(renderer.autoClearDepth).toBe(false);
+    expect(renderer.getRenderTarget()).toBeNull();
+  });
+
+  it('reuses an initialized host renderer across loads', async () => {
+    vi.spyOn(renderer, 'hasInitialized').mockReturnValue(true);
+    await graph.set(data());
+    await graph.set(data());
+    expect(renderer.init).not.toHaveBeenCalled();
+  });
+
+  it('skips renderer startup if disposed while loading the lazy module', async () => {
+    vi.doMock('./webgpu.mjs', async (original) => {
+      graph.dispose();
+      return original();
+    });
+    try {
+      await graph.set(data());
+      expect(graph.ready).toBe(false);
+      expect(renderer.init).not.toHaveBeenCalled();
+    } finally {
+      vi.doUnmock('./webgpu.mjs');
+    }
   });
 
   it('disposes replaced resources, discards stale reads and leaves the renderer alive', async () => {

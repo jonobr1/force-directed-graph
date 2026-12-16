@@ -64,28 +64,29 @@ export class Hit {
 
   compute(renderer, camera) {
 
-    const { parent } = this;
+    const { points } = this.parent;
     const renderTarget = renderer.getRenderTarget();
-
-    renderer.setRenderTarget(this.renderTarget);
-
-    const material = parent.points.material;
-    const visible = parent.links.visible;
+    const material = points.material;
     const alpha = renderer.getClearAlpha();
-
+    const autoClear = renderer.autoClear;
     renderer.getClearColor(color);
 
-    parent.points.material = this.material;
-    parent.links.visible = false;
-
-    renderer.setClearColor(0x000000, 0);
-    renderer.render(parent, camera);
-
-    parent.points.material = material;
-    parent.links.visible = visible;
-
-    renderer.setRenderTarget(renderTarget);
-    renderer.setClearColor(color, alpha);
+    // Only the points encode node IDs. In particular, labels draw over the
+    // nodes with depth testing disabled and must stay out of this pass.
+    points.updateWorldMatrix(true, false);
+    try {
+      points.material = this.material;
+      renderer.setRenderTarget(this.renderTarget);
+      renderer.setClearColor(0x000000, 0);
+      renderer.autoClear = false;
+      renderer.clear(true, true, false);
+      renderer.render(points, camera);
+    } finally {
+      points.material = material;
+      renderer.autoClear = autoClear;
+      renderer.setRenderTarget(renderTarget);
+      renderer.setClearColor(color, alpha);
+    }
 
   }
 

@@ -25,7 +25,7 @@
 </script>
 <script type="module">
   import { OrthographicCamera, Scene, Vector2, WebGLRenderer } from 'three';
-  import { WebGPURenderer } from 'three/webgpu';
+  import { RenderTarget, WebGPURenderer } from 'three/webgpu';
   import { ForceDirectedGraph } from '../build/fdg.module.js';
 
   const output = document.querySelector('output');
@@ -48,8 +48,7 @@
     graph.nodeScale = 18;
     graph.linewidth = 3;
     graph.linksInheritColor = true;
-    graph.update(0).update(16);
-    renderer.render(scene, camera);
+    // A graph that starts paused must be pickable before its first update.
 
     const pointer = new Vector2(0.15, 35 / 150);
     const hit = await graph.intersectAsync(pointer, camera);
@@ -57,6 +56,42 @@
       throw Error(name + ' failed to pick the static node');
     }
 
+    scene.visible = false;
+    if (await graph.intersectAsync(pointer, camera)) throw Error(name + ' picked a hidden group');
+    scene.visible = true;
+    graph.visible = false;
+    if (await graph.intersectAsync(pointer, camera)) throw Error(name + ' picked a hidden graph');
+    graph.visible = true;
+    renderer.autoClearColor = renderer.autoClearDepth = false;
+    if (await graph.intersectAsync(new Vector2(0.01, 0.01), camera)) {
+      throw Error(name + ' reused an old hit');
+    }
+    if (renderer.autoClearColor || renderer.autoClearDepth) throw Error(name + ' changed clear settings');
+    renderer.autoClearColor = renderer.autoClearDepth = true;
+
+    if (renderer.isWebGPURenderer) {
+      renderer.setPixelRatio(2);
+      renderer.setViewport(40, 30, 180, 135);
+      const pick = (dx) => graph.intersectAsync(new Vector2((67 + dx) / 360, 61.5 / 270), camera);
+      // A radius of 9 drawing-buffer pixels covers 4.5 CSS pixels at DPR 2.
+      if ((await pick(3))?.data.id !== 0 || await pick(6)) throw Error(name + ' missed the pick radius');
+      // Sample the horizontal link at its midpoint inside an offset viewport.
+      // A full-frame distance calculation incorrectly discards this pixel.
+      const target = new RenderTarget(360, 270);
+      target.viewport.set(40, 30, 180, 135);
+      renderer.setRenderTarget(target);
+      renderer.render(scene, camera);
+      renderer.setRenderTarget(null);
+      const row = renderer.backend.isWebGLBackend ? 270 - 62 : 61;
+      const pixel = await renderer.readRenderTargetPixelsAsync(target, 130, row, 1, 1);
+      target.dispose();
+      if (Math.min(pixel[0], pixel[1]) < 50) throw Error(name + ' lost a viewport link');
+      renderer.setPixelRatio(1);
+      renderer.setSize(360, 270, false);
+    }
+
+    graph.update(0).update(16);
+    renderer.render(scene, camera);
     graph.is2D = true;
     graph.pinStrength = 0.5;
     graph.alpha = 0.6;

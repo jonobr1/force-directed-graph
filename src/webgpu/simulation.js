@@ -25,8 +25,10 @@ export function simulation({ positions, velocities, u, size }, textures) {
       .add(textureLoad(velocities, xy).xyz);
     const dimensions = vec3(1, 1, u.is2D.oneMinus());
     const id = index(pixel);
-    const start = int(u.uBeginning.mul(u.uNodeAmount).ceil()).max(0);
-    const end = int(u.uEnding.mul(u.uNodeAmount).ceil()).min(int(u.uNodeAmount));
+    // Earlier TSL releases emit mixed int/float overloads for integer min/max.
+    const bound = (fraction) => int(fraction.mul(u.uNodeAmount).ceil().clamp(0, u.uNodeAmount));
+    const start = bound(u.uBeginning);
+    const end = bound(u.uEnding);
     const active = (i) => i.greaterThanEqual(start).and(i.lessThan(end));
     const force = vec3(0).toVar();
 

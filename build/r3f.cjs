@@ -2157,21 +2157,26 @@ var Hit = class {
     }
   }
   compute(renderer, camera) {
-    const { parent } = this;
+    const { points: points2 } = this.parent;
     const renderTarget = renderer.getRenderTarget();
-    renderer.setRenderTarget(this.renderTarget);
-    const material = parent.points.material;
-    const visible = parent.links.visible;
+    const material = points2.material;
     const alpha = renderer.getClearAlpha();
+    const autoClear = renderer.autoClear;
     renderer.getClearColor(color2);
-    parent.points.material = this.material;
-    parent.links.visible = false;
-    renderer.setClearColor(0, 0);
-    renderer.render(parent, camera);
-    parent.points.material = material;
-    parent.links.visible = visible;
-    renderer.setRenderTarget(renderTarget);
-    renderer.setClearColor(color2, alpha);
+    points2.updateWorldMatrix(true, false);
+    try {
+      points2.material = this.material;
+      renderer.setRenderTarget(this.renderTarget);
+      renderer.setClearColor(0, 0);
+      renderer.autoClear = false;
+      renderer.clear(true, true, false);
+      renderer.render(points2, camera);
+    } finally {
+      points2.material = material;
+      renderer.autoClear = autoClear;
+      renderer.setRenderTarget(renderTarget);
+      renderer.setClearColor(color2, alpha);
+    }
   }
   dispose() {
     if (!this.material) return;
@@ -2673,9 +2678,11 @@ function createInlineWorker(wasmUrl) {
   const workerCode = createWorkerCode(wasmUrl);
   const blob = new Blob([workerCode], { type: "application/javascript" });
   const workerUrl = URL.createObjectURL(blob);
-  const worker = new Worker(workerUrl);
-  worker.addEventListener("error", () => URL.revokeObjectURL(workerUrl));
-  return worker;
+  try {
+    return new Worker(workerUrl);
+  } finally {
+    URL.revokeObjectURL(workerUrl);
+  }
 }
 
 // src/texture-worker-manager.js
@@ -2683,6 +2690,8 @@ var import_meta = {};
 var TextureWorkerManager = class {
   constructor() {
     this.worker = null;
+    this.initialization = null;
+    this.resolveInit = null;
     this.isWorkerReady = false;
     this.isWasmReady = false;
     this.requestId = 0;
@@ -2711,36 +2720,29 @@ var TextureWorkerManager = class {
    * Initialize the worker
    * @returns {Promise<boolean>} True if worker initialized successfully
    */
-  async init() {
-    if (!this.workerSupported) {
-      return false;
-    }
+  init() {
+    if (!this.workerSupported) return Promise.resolve(false);
+    if (this.initialization) return this.initialization;
+    let worker;
     try {
-      const wasmUrl = this.resolveWasmUrl();
-      this.worker = createInlineWorker(wasmUrl);
-      this.worker.onmessage = (event) => {
-        this.handleWorkerMessage(event.data);
-      };
-      this.worker.onerror = (error) => {
-        console.warn("Texture worker error:", error);
-        this.isWorkerReady = false;
-      };
-      await new Promise((resolve) => {
-        const checkReady = () => {
-          if (!this.worker || this.isWorkerReady) {
-            resolve();
-          } else {
-            setTimeout(checkReady, 50);
-          }
-        };
-        this.worker.postMessage({ type: "init" });
-        checkReady();
-      });
-      return this.isWorkerReady;
+      worker = createInlineWorker(this.resolveWasmUrl());
     } catch (error) {
       console.warn("Failed to initialize texture worker:", error);
-      return false;
+      return Promise.resolve(false);
     }
+    this.worker = worker;
+    this.initialization = new Promise((resolve) => {
+      this.resolveInit = resolve;
+    });
+    worker.onmessage = ({ data }) => {
+      if (this.worker === worker) this.handleWorkerMessage(data);
+    };
+    worker.onerror = worker.onmessageerror = (error) => {
+      if (this.worker !== worker) return;
+      console.warn("Texture worker error:", error);
+      this.dispose();
+    };
+    return this.initialization;
   }
   /**
    * Handle messages from worker
@@ -2752,6 +2754,8 @@ var TextureWorkerManager = class {
       case "wasm-ready":
         this.isWasmReady = success;
         this.isWorkerReady = true;
+        this.resolveInit?.(true);
+        this.resolveInit = null;
         break;
       case "texture-processed":
         const request = this.pendingRequests.get(requestId);
@@ -2766,6 +2770,7 @@ var TextureWorkerManager = class {
         break;
       case "error":
         console.error("Worker error:", error);
+        this.dispose();
         break;
     }
   }
@@ -2832,13 +2837,18 @@ var TextureWorkerManager = class {
    * Cleanup worker resources
    */
   dispose() {
+    this.resolveInit?.(false);
+    this.resolveInit = null;
+    this.initialization = null;
     if (this.worker) {
       this.pendingRequests.forEach((request) => {
         request.reject(new Error("Worker disposed"));
       });
       this.pendingRequests.clear();
-      this.worker.terminate();
+      const worker = this.worker;
       this.worker = null;
+      worker.onmessage = worker.onerror = worker.onmessageerror = null;
+      worker.terminate();
       this.isWorkerReady = false;
       this.isWasmReady = false;
     }
@@ -2909,6 +2919,22 @@ function buildLinkTextureData(preparedLinks, nodeAmount, size2) {
     linkRangesData,
     packedLinkAmount: packedLinks.length
   };
+}
+function bindWebGLTextures(graph) {
+  const positions2 = graph.getTexture("positions");
+  for (const child of graph.children) {
+    const uniforms = child.material?.uniforms;
+    if (uniforms?.texturePositions) uniforms.texturePositions.value = positions2;
+    if (uniforms?.textureTargetPositions) {
+      uniforms.textureTargetPositions.value = graph.userData.textures.targetPositions;
+    }
+  }
+}
+function canPick(points2) {
+  for (let object = points2; object; object = object.parent) {
+    if (!object.visible) return false;
+  }
+  return !!points2;
 }
 function disposeGraphData(graph) {
   const { gpgpu, textures, webgpu } = graph.userData;
@@ -3078,6 +3104,7 @@ var ForceDirectedGraph = class extends import_three8.Group {
     if (!isCurrent()) return;
     await generate();
     if (!isCurrent()) return;
+    if (!this.userData.webgpu) bindWebGLTextures(this);
     this.ready = true;
     callback?.();
     async function fill() {
@@ -3191,7 +3218,8 @@ var ForceDirectedGraph = class extends import_three8.Group {
       scope.userData.packedLinkAmount = packedLinkAmount;
       if (renderer.isWebGPURenderer) {
         const { WebGPUGraph } = await import("./webgpu.mjs");
-        await renderer.init();
+        if (!isCurrent()) return;
+        if (!renderer.hasInitialized()) await renderer.init();
         if (!isCurrent()) return;
         const backend = new WebGPUGraph(renderer, textures, uniforms);
         scope.userData.webgpu = backend;
@@ -3358,7 +3386,7 @@ var ForceDirectedGraph = class extends import_three8.Group {
     if (!this.ready) {
       return this;
     }
-    const { gpgpu, renderer, textures, uniforms, webgpu } = this.userData;
+    const { gpgpu, renderer, uniforms, webgpu } = this.userData;
     uniforms.alpha.value *= uniforms.decay.value;
     uniforms.time.value = time / 1e3;
     renderer.getSize(size);
@@ -3370,14 +3398,7 @@ var ForceDirectedGraph = class extends import_three8.Group {
       return this;
     }
     gpgpu.compute();
-    const texture = this.getTexture("positions");
-    for (let i = 0; i < this.children.length; i++) {
-      const child = this.children[i];
-      child.material.uniforms.texturePositions.value = texture;
-      if (child.material.uniforms.textureTargetPositions) {
-        child.material.uniforms.textureTargetPositions.value = textures.targetPositions;
-      }
-    }
+    bindWebGLTextures(this);
     return this;
   }
   /**
@@ -3391,6 +3412,7 @@ var ForceDirectedGraph = class extends import_three8.Group {
     if (renderer.isWebGPURenderer) {
       throw new Error("WebGPURenderer requires intersectAsync(pointer, camera).");
     }
+    if (!this.ready || !canPick(this.points)) return null;
     renderer.getSize(size);
     hit2.setSize(size.x, size.y);
     hit2.compute(renderer, camera);
@@ -3413,6 +3435,7 @@ var ForceDirectedGraph = class extends import_three8.Group {
       return null;
     }
     const index = rgbToIndex({ r, g, b }) - 1;
+    if (!this.userData.data.nodes[index]) return null;
     const point = this.getPositionFromIndex(index);
     return {
       point,
@@ -3426,6 +3449,7 @@ var ForceDirectedGraph = class extends import_three8.Group {
       const hit3 = this.intersect(pointer, camera);
       return hit3 && { data: hit3.data, point: hit3.point.clone() };
     }
+    if (!canPick(this.points)) return null;
     const hit2 = await webgpu.pick(pointer, camera, this.points);
     if (!hit2 || this.userData.webgpu !== webgpu || !data.nodes[hit2.index]) return null;
     return { point: hit2.point, data: data.nodes[hit2.index] };

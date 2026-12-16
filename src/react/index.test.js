@@ -79,6 +79,27 @@ describe('standalone React component', () => {
     expect(active.dispose).toHaveBeenCalledOnce();
   });
 
+  it('clears the ref if the renderer replacement fails and recovers on retry', async () => {
+    host = document.createElement('div');
+    root = createRoot(host);
+    const ref = createRef();
+    const onError = vi.fn();
+    const error = new Error('renderer unavailable');
+    const render = (createRenderer) => act(async () => {
+      root.render(h(ForceDirectedGraph, { data, ref, onError, createRenderer }));
+    });
+    await render();
+    const previous = ref.current;
+    await render(() => { throw error; });
+    expect(onError).toHaveBeenCalledExactlyOnceWith(error);
+    expect(previous.dispose).toHaveBeenCalledOnce();
+    expect(ref.current).toBeNull();
+    expect(host.querySelector('canvas')).toBeNull();
+    await render();
+    expect(ref.current).toBe(mocks.graphs.at(-1));
+    expect(ref.current).not.toBe(previous);
+  });
+
   it('survives StrictMode, updates props, pauses, resizes, and cleans up', async () => {
     const observers = [];
     vi.stubGlobal('ResizeObserver', class {

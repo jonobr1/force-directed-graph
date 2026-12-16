@@ -149,9 +149,11 @@ export function GraphScene({ data }) {
 }
 ```
 
-Fiber 8 expects a synchronous factory. When using its `createRoot` API, pass
-an already initialized renderer to `root.configure({ gl: renderer })`.
-The graph never starts a second render loop or disposes the Fiber renderer.
+Fiber 8 expects a synchronous factory. With its `createRoot` API, call
+`root.configure({ gl: renderer, size })`, then `await renderer.init()` before
+`root.render(...)`. This lets Fiber set the canvas size and pixel ratio before
+Three r180 allocates its drawing buffers. The graph never starts a second
+render loop or disposes the Fiber renderer.
 
 ## Data updates, refs and cleanup
 

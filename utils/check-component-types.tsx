@@ -24,6 +24,7 @@ export const invalidCamera = <FiberGraph data={data} cameraPosition={[0, 0, 100]
 // The package's pinned @types/three predates the three/webgpu entry point.
 declare const gpu: {
   isWebGPURenderer: true;
+  hasInitialized(): boolean;
   domElement: HTMLCanvasElement;
   init(): Promise<void>;
 };

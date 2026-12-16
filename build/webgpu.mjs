@@ -7,7 +7,8 @@ import {
   RenderTarget,
   TSL as TSL3,
   Vector2,
-  Vector3
+  Vector3,
+  Vector4
 } from "three/webgpu";
 
 // src/math.js
@@ -36,8 +37,9 @@ function simulation({ positions, velocities, u, size }, textures) {
     const projected = (xy) => textureLoad(positions, xy).xyz.add(textureLoad(velocities, xy).xyz);
     const dimensions = vec3(1, 1, u.is2D.oneMinus());
     const id = index(pixel);
-    const start = int(u.uBeginning.mul(u.uNodeAmount).ceil()).max(0);
-    const end = int(u.uEnding.mul(u.uNodeAmount).ceil()).min(int(u.uNodeAmount));
+    const bound = (fraction) => int(fraction.mul(u.uNodeAmount).ceil().clamp(0, u.uNodeAmount));
+    const start = bound(u.uBeginning);
+    const end = bound(u.uEnding);
     const active = (i) => i.greaterThanEqual(start).and(i.lessThan(end));
     const force = vec3(0).toVar();
     If(active(id), () => {
@@ -88,10 +90,10 @@ var {
   mix: mix2,
   modelViewMatrix,
   positionGeometry,
-  screenCoordinate: screenCoordinate2,
   screenDPR,
-  screenSize,
   smoothstep,
+  viewportCoordinate,
+  viewportSize,
   texture,
   textureLoad: textureLoad2,
   uniform,
@@ -122,7 +124,7 @@ function diameter(u, view) {
   return u.nodeRadius.mul(u.nodeScale).mul(attribute("pointSize", "float")).mul(scale(u, view.z.negate()));
 }
 function billboard(clip, pixels, visible) {
-  const offset = pixels.mul(2).div(screenSize).mul(clip.w);
+  const offset = pixels.mul(2).div(viewportSize).mul(clip.w);
   return visible.select(vec42(clip.xy.add(offset), clip.zw), vec42(0, 0, 2, 1));
 }
 function tint(color, inherit, base = attribute("color", "vec3")) {
@@ -162,7 +164,7 @@ function pointMaterial(graph, atlas) {
   const r = varying(corner).length();
   if (!atlas) {
     const pixel = clip.xy.mul(graph.hitSize).sub(graph.hitOffset.mul(clip.w));
-    const offset = corner.mul(diameter(u, view)).mul(2).mul(clip.w);
+    const offset = corner.mul(diameter(u, view)).mul(clip.w);
     const vertex2 = visible.select(vec42(pixel.add(offset), clip.zw), vec42(0, 0, 2, 1));
     const hit = material(vertex2, Fn2(() => {
       r.greaterThan(1).discard();
@@ -196,7 +198,7 @@ function linkMaterial(graph) {
   const { u } = graph;
   const a = center(graph, attribute("source", "vec3"));
   const b = center(graph, attribute("linkTarget", "vec3"));
-  const toScreen = (clip2) => clip2.xy.div(clip2.w).mul(0.5).add(0.5).mul(screenSize);
+  const toScreen = (clip2) => clip2.xy.div(clip2.w).mul(0.5).add(0.5).mul(viewportSize);
   const start = toScreen(a.clip);
   const end = toScreen(b.clip);
   const delta = end.sub(start);
@@ -210,7 +212,8 @@ function linkMaterial(graph) {
   const offset = dir.mul(corner.x).add(normal.mul(corner.y)).mul(radius.add(1));
   const vertex = billboard(clip, offset, a.visible.and(b.visible));
   const result = material(vertex, Fn2(() => {
-    const p = vec2(screenCoordinate2.x, screenSize.y.sub(screenCoordinate2.y)).sub(varying(start));
+    const local = vec2(viewportCoordinate.x, viewportSize.y.sub(viewportCoordinate.y));
+    const p = local.sub(varying(start));
     const along = p.dot(varying(dir));
     const across = p.dot(varying(normal)).abs();
     const len = varying(length);
@@ -256,7 +259,7 @@ function labelMaterial(graph, { texture: atlas, entries }) {
 }
 
 // src/webgpu.mjs
-var { ivec2: ivec23, screenCoordinate: screenCoordinate3, texture: texture2, textureLoad: textureLoad3, uniform: uniform2 } = TSL3;
+var { ivec2: ivec23, screenCoordinate: screenCoordinate2, texture: texture2, textureLoad: textureLoad3, uniform: uniform2 } = TSL3;
 function frame(size) {
   const target = () => new RenderTarget(size, size, {
     type: FloatType,
@@ -283,6 +286,7 @@ var WebGPUGraph = class {
     this.positions = texture2(this.current.positions.texture);
     this.velocities = texture2(this.current.velocities.texture);
     this.hitTarget = new RenderTarget(1, 1, { type: FloatType });
+    this.hitViewport = new Vector4();
     this.hitSize = uniform2(new Vector2());
     this.hitOffset = uniform2(new Vector2());
     this.hitMaterial = null;
@@ -296,7 +300,7 @@ var WebGPUGraph = class {
   init() {
     this.passes = simulation(this, this.textures);
     this.hitMaterial = pointMaterial(this);
-    const input = textureLoad3(this.textures.positions, ivec23(screenCoordinate3));
+    const input = textureLoad3(this.textures.positions, ivec23(screenCoordinate2));
     const copy = pass(input);
     try {
       this.withRenderer(() => {
@@ -356,15 +360,19 @@ var WebGPUGraph = class {
   }
   async pick(pointer, camera, points) {
     const { renderer, hitTarget, hitMaterial } = this;
-    const { x: width, y: height } = renderer.getSize(this.hitSize.value);
-    if (!width || !height) return null;
-    this.hitOffset.value.set(
-      width * (clamp(pointer.x, 0, 1) * 2 - 1),
-      height * (1 - clamp(pointer.y, 0, 1) * 2)
-    );
+    const buffer = renderer.getDrawingBufferSize(this.hitSize.value);
+    const viewport = renderer.getViewport(this.hitViewport).multiplyScalar(renderer.getPixelRatio()).floor();
+    const { width, height } = viewport;
+    const x = clamp(pointer.x, 0, 1) * buffer.x - viewport.x;
+    const y = clamp(pointer.y, 0, 1) * buffer.y - viewport.y;
+    if (!width || !height || x < 0 || x > width || y < 0 || y > height) return null;
+    this.hitSize.value.set(width, height);
+    this.hitOffset.value.set(2 * x - width, height - 2 * y);
     this.withRenderer(() => {
       renderer.setRenderTarget(hitTarget);
       renderer.setClearColor(0, 0);
+      renderer.autoClear = false;
+      renderer.clear(true, true, false);
       const previous = points.material;
       points.updateWorldMatrix(true, false);
       points.material = hitMaterial;

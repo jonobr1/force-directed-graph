@@ -96,6 +96,24 @@ function buildLinkTextureData(preparedLinks, nodeAmount, size) {
   };
 }
 
+function bindWebGLTextures(graph) {
+  const positions = graph.getTexture('positions');
+  for (const child of graph.children) {
+    const uniforms = child.material?.uniforms;
+    if (uniforms?.texturePositions) uniforms.texturePositions.value = positions;
+    if (uniforms?.textureTargetPositions) {
+      uniforms.textureTargetPositions.value = graph.userData.textures.targetPositions;
+    }
+  }
+}
+
+function canPick(points) {
+  for (let object = points; object; object = object.parent) {
+    if (!object.visible) return false;
+  }
+  return !!points;
+}
+
 function disposeGraphData(graph) {
   const { gpgpu, textures, webgpu } = graph.userData;
   webgpu?.dispose();
@@ -277,6 +295,7 @@ class ForceDirectedGraph extends Group {
     if (!isCurrent()) return;
     await generate();
     if (!isCurrent()) return;
+    if (!this.userData.webgpu) bindWebGLTextures(this);
     this.ready = true;
     callback?.();
 
@@ -433,7 +452,8 @@ class ForceDirectedGraph extends Group {
       scope.userData.packedLinkAmount = packedLinkAmount;
       if (renderer.isWebGPURenderer) {
         const { WebGPUGraph } = await import('./webgpu.mjs');
-        await renderer.init();
+        if (!isCurrent()) return;
+        if (!renderer.hasInitialized()) await renderer.init();
         if (!isCurrent()) return;
         const backend = new WebGPUGraph(renderer, textures, uniforms);
         scope.userData.webgpu = backend;
@@ -633,7 +653,7 @@ class ForceDirectedGraph extends Group {
       return this;
     }
 
-    const { gpgpu, renderer, textures, uniforms, webgpu } = this.userData;
+    const { gpgpu, renderer, uniforms, webgpu } = this.userData;
 
     uniforms.alpha.value *= uniforms.decay.value;
     uniforms.time.value = time / 1000;
@@ -648,17 +668,7 @@ class ForceDirectedGraph extends Group {
       return this;
     }
     gpgpu.compute();
-    const texture = this.getTexture('positions');
-
-    for (let i = 0; i < this.children.length; i++) {
-      const child = this.children[i];
-      child.material.uniforms.texturePositions.value = texture;
-      if (child.material.uniforms.textureTargetPositions) {
-        child.material.uniforms.textureTargetPositions.value =
-          textures.targetPositions;
-      }
-    }
-
+    bindWebGLTextures(this);
     return this;
   }
 
@@ -674,6 +684,7 @@ class ForceDirectedGraph extends Group {
       throw new Error('WebGPURenderer requires intersectAsync(pointer, camera).');
     }
 
+    if (!this.ready || !canPick(this.points)) return null;
     renderer.getSize(size);
 
     hit.setSize(size.x, size.y);
@@ -702,6 +713,7 @@ class ForceDirectedGraph extends Group {
     }
 
     const index = rgbToIndex({ r, g, b }) - 1;
+    if (!this.userData.data.nodes[index]) return null;
     const point = this.getPositionFromIndex(index);
     return {
       point,
@@ -716,6 +728,7 @@ class ForceDirectedGraph extends Group {
       const hit = this.intersect(pointer, camera);
       return hit && { data: hit.data, point: hit.point.clone() };
     }
+    if (!canPick(this.points)) return null;
     const hit = await webgpu.pick(pointer, camera, this.points);
     if (!hit || this.userData.webgpu !== webgpu || !data.nodes[hit.index]) return null;
     return { point: hit.point, data: data.nodes[hit.index] };

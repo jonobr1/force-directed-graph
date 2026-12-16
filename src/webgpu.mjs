@@ -1,6 +1,6 @@
 import {
   FloatType, Mesh, NearestFilter, RendererUtils, RenderTarget,
-  TSL, Vector2, Vector3,
+  TSL, Vector2, Vector3, Vector4,
 } from 'three/webgpu';
 import { clamp } from './math.js';
 import { pass, simulation } from './webgpu/simulation.js';
@@ -33,6 +33,7 @@ export class WebGPUGraph {
     this.positions = texture(this.current.positions.texture);
     this.velocities = texture(this.current.velocities.texture);
     this.hitTarget = new RenderTarget(1, 1, { type: FloatType });
+    this.hitViewport = new Vector4();
     this.hitSize = uniform(new Vector2());
     this.hitOffset = uniform(new Vector2());
     this.hitMaterial = null;
@@ -118,15 +119,22 @@ export class WebGPUGraph {
 
   async pick(pointer, camera, points) {
     const { renderer, hitTarget, hitMaterial } = this;
-    const { x: width, y: height } = renderer.getSize(this.hitSize.value);
-    if (!width || !height) return null;
-    this.hitOffset.value.set(
-      width * (clamp(pointer.x, 0, 1) * 2 - 1),
-      height * (1 - clamp(pointer.y, 0, 1) * 2),
-    );
+    // Pointers are canvas-relative. Convert to physical viewport pixels so
+    // the 1x1 pass uses the same projection and radius as the visible quads.
+    const buffer = renderer.getDrawingBufferSize(this.hitSize.value);
+    const viewport = renderer.getViewport(this.hitViewport)
+      .multiplyScalar(renderer.getPixelRatio()).floor();
+    const { width, height } = viewport;
+    const x = clamp(pointer.x, 0, 1) * buffer.x - viewport.x;
+    const y = clamp(pointer.y, 0, 1) * buffer.y - viewport.y;
+    if (!width || !height || x < 0 || x > width || y < 0 || y > height) return null;
+    this.hitSize.value.set(width, height);
+    this.hitOffset.value.set(2 * x - width, height - 2 * y);
     this.withRenderer(() => {
       renderer.setRenderTarget(hitTarget);
       renderer.setClearColor(0, 0);
+      renderer.autoClear = false;
+      renderer.clear(true, true, false);
       const previous = points.material;
       points.updateWorldMatrix(true, false);
       points.material = hitMaterial;
