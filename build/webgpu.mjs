@@ -239,7 +239,15 @@ function labelMaterial(graph, { texture: atlas, entries }) {
   const { clip, view, visible } = center(graph, attribute("source", "vec3"));
   const count = uniform(entries.length);
   const quota = u.obscurity.oneMinus().mul(count).add(0.5).floor();
-  const show = visible.and(attribute("selectionRank", "float").lessThan(quota)).and(view.z.negate().greaterThan(u.labelNear));
+  const fogLimit = uniform(0).onObjectUpdate(({ scene, material: material2, camera }) => {
+    const fog = scene.fog;
+    if (!material2.fog || scene.fogNode || !fog) return camera.far;
+    if (fog.isFog) return (fog.near + fog.far) * 0.5;
+    if (fog.isFogExp2 && fog.density) return Math.sqrt(Math.LN2) / Math.abs(fog.density);
+    return camera.far;
+  });
+  const depth = view.z.negate();
+  const show = visible.and(attribute("selectionRank", "float").lessThan(quota)).and(depth.greaterThan(u.labelNear)).and(depth.lessThanEqual(fogLimit));
   const height = diameter(u, view).mul(u.labelFontSize).mul(0.1);
   const corner = positionGeometry.xy.mul(0.5);
   const offset = vec2(

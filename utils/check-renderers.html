@@ -24,7 +24,7 @@
 }
 </script>
 <script type="module">
-  import { OrthographicCamera, Scene, Vector2, WebGLRenderer } from 'three';
+  import { Fog, FogExp2, OrthographicCamera, Scene, Vector2, WebGLRenderer } from 'three';
   import { RenderTarget, WebGPURenderer } from 'three/webgpu';
   import { ForceDirectedGraph } from '../build/fdg.module.js';
 
@@ -103,6 +103,34 @@
     graph.labelColor.set(0xffffff);
     await graph.refreshLabels();
     graph.labels.fontSize = 7;
+
+    // Only the static node has a label. Its view depth is 100 even with
+    // orthographic projection. Change the fog without rebuilding the graph.
+    const ctx = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+    ctx.canvas.width = 360;
+    ctx.canvas.height = 270;
+    graph.points.visible = graph.links.visible = false;
+    renderer.setClearColor(0x000000, 1);
+    function expectLabel(visible, description) {
+      renderer.render(scene, camera);
+      ctx.drawImage(renderer.domElement, 0, 0);
+      const pixels = ctx.getImageData(0, 0, 360, 270).data;
+      if (pixels.some((v, i) => i % 4 === 0 && v > 8) !== visible) {
+        throw Error(name + ' failed label visibility with ' + description);
+      }
+    }
+    scene.fog = new Fog(0, 50, 150);
+    expectLabel(true, '50% fog');
+    scene.fog.far = 140;
+    expectLabel(false, 'more than 50% fog');
+    scene.fog = new FogExp2(0, 0.009);
+    expectLabel(false, 'exponential fog');
+    scene.fog.density = 0;
+    expectLabel(true, 'zero fog density');
+    scene.fog = null;
+    expectLabel(true, 'no fog');
+    graph.points.visible = graph.links.visible = true;
+    renderer.setClearColor(0x1c2435, 1);
     renderer.render(scene, camera);
 
     const positions = await Promise.all(nodes.map(({ id }) => graph.getPositionFromIndexAsync(id)));
