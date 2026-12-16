@@ -499,10 +499,10 @@ export function createInlineWorker(wasmUrl) {
   const blob = new Blob([workerCode], { type: 'application/javascript' });
   const workerUrl = URL.createObjectURL(blob);
   
-  const worker = new Worker(workerUrl);
-  
-  // Clean up blob URL when worker terminates
-  worker.addEventListener('error', () => URL.revokeObjectURL(workerUrl));
-  
-  return worker;
+  try {
+    return new Worker(workerUrl);
+  } finally {
+    // Worker construction has already captured the script URL.
+    URL.revokeObjectURL(workerUrl);
+  }
 }

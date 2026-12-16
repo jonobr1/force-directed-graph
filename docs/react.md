@@ -42,6 +42,7 @@ animation loop when unmounted. It renders a `div`; HTML attributes such as `id`,
 
 | Prop | Default | Description |
 | --- | --- | --- |
+| `createRenderer` | WebGLRenderer | Optional synchronous factory receiving `{ antialias, alpha }`. The component owns and disposes its return value. |
 | `data` | required | The core graph's `{ nodes, links }` data format. |
 | `options` | `{}` | Graph settings such as `is2D`, `linewidth`, `repulsion` and `nodeScale`. Color settings accept Three.js color representations, including CSS strings. |
 | `paused` | `false` | Stops simulation updates while allowing rendering and camera interaction. |
@@ -91,7 +92,7 @@ export default function App() {
 }
 ```
 
-Place this component inside an existing `<Canvas>`. It uses that Canvas's WebGL
+Place this component inside an existing `<Canvas>`. It uses that Canvas's Three.js
 renderer, camera and frame loop. The shared `data`, `options`, `paused`,
 `onReady`, `onError` and `ref` props work as above. Group props such as `position`,
 `rotation`, `scale` and `visible`, plus scene children, are supported. The Canvas
@@ -103,8 +104,56 @@ Fiber's elapsed seconds to the core graph's milliseconds. With
 `frameloop="demand"`, it requests another frame while the simulation is running.
 Set `paused` to stop those requests. `frameloop="never"` requires the host to
 advance frames itself. Standard mesh raycasting doesn't reflect the
-GPU-displaced graph points; use the core `graph.intersect(pointer, camera)` API
-through the ref when implementing node picking.
+GPU-displaced graph points. Use `await ref.current.intersectAsync(pointer, camera)`
+after the graph is ready. Both renderers accept the same pointer coordinates,
+normalized from 0 to 1 relative to the top-left corner of the canvas.
+
+## WebGPU
+
+The standalone component accepts a renderer factory. Keep its identity stable
+across renders. Changing the factory recreates the renderer and graph.
+
+```jsx
+import { WebGPURenderer } from 'three/webgpu';
+import { ForceDirectedGraph } from '@jonobr1/force-directed-graph/react';
+
+const createRenderer = (parameters) => new WebGPURenderer(parameters);
+
+export function Graph({ data }) {
+  return <ForceDirectedGraph data={data} createRenderer={createRenderer} />;
+}
+```
+
+Inside React Three Fiber, the graph uses the existing Canvas renderer without
+any extra props. If your Canvas already renders with WebGPU, keep its setup.
+With Fiber 9, initialize the renderer in the
+[async Canvas factory](https://r3f.docs.pmnd.rs/api/canvas#webgpu).
+
+```jsx
+import { Canvas } from '@react-three/fiber';
+import { WebGPURenderer } from 'three/webgpu';
+import { ForceDirectedGraph } from '@jonobr1/force-directed-graph/r3f';
+
+async function createRenderer(parameters) {
+  const renderer = new WebGPURenderer(parameters);
+  await renderer.init();
+  return renderer;
+}
+
+export function GraphScene({ data }) {
+  return (
+    <Canvas gl={createRenderer} camera={{ position: [0, 0, 100] }}>
+      <ForceDirectedGraph data={data} />
+    </Canvas>
+  );
+}
+```
+
+Fiber 8 expects a synchronous factory. With its `createRoot` API, call
+`root.configure({ gl: renderer, size })`, then `await renderer.init()` before
+`root.render(...)`. This lets Fiber set the canvas size and pixel ratio before
+Three r180 allocates its drawing buffers. The graph never starts a second
+render loop or disposes the Fiber renderer.
 
 ## Data updates, refs and cleanup
 
@@ -124,7 +173,7 @@ Unmounting detaches the graph immediately and disposes its resources after any
 in-flight data load settles. The standalone component also releases its renderer
 and controls. The R3F component leaves the shared Canvas renderer to its owner.
 Both handle React's StrictMode effect replay. Mount these browser components on
-the client; WebGL rendering is not performed during server rendering.
+the client. Neither renderer runs during server rendering.
 
 ## CodePen-ready snippets
 

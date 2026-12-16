@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Force Directed Graph · Renderer comparison</title>
+<style>
+  body { background: #101522; color: #edf4ff; font: 16px system-ui; margin: 4vw; }
+  h1 { font-size: 1.5rem; }
+  main { display: flex; flex-wrap: wrap; gap: 20px; }
+  figure { margin: 0; }
+  canvas { display: block; max-width: 100%; height: auto; margin-top: 12px; }
+  output { color: #89e2d4; }
+</style>
+<h1>Force Directed Graph</h1>
+<p><output>Checking simulation and picking…</output></p>
+<main></main>
+<script type="importmap">
+{
+  "imports": {
+    "three": "../node_modules/three/build/three.module.js",
+    "three/webgpu": "../node_modules/three/build/three.webgpu.js",
+    "three/examples/": "../node_modules/three/examples/"
+  }
+}
+</script>
+<script type="module">
+  import { Fog, FogExp2, OrthographicCamera, Scene, Vector2, WebGLRenderer } from 'three';
+  import { RenderTarget, WebGPURenderer } from 'three/webgpu';
+  import { ForceDirectedGraph } from '../build/fdg.module.js';
+
+  const output = document.querySelector('output');
+
+  async function check(renderer, name) {
+    const nodes = [
+      [-70, 40, 0, '#fa8585'], [70, 40, 12, '#9eebba'], [0, -35, -30, '#829bff'],
+      [40, 0, 0, '#ffda70'], [70, -50, 0, '#5accd6'],
+    ].map(([x, y, z, color], id) => ({ id, x, y, z, color, isStatic: id === 0 }));
+    const links = [{ source: 0, target: 1 }, { source: 0, target: 2 }, { source: 2, target: 4 }];
+    const scene = new Scene();
+    const camera = new OrthographicCamera(-100, 100, 75, -75, 0.1, 500);
+    camera.position.z = 100;
+    renderer.setSize(360, 270, false);
+    renderer.setClearColor(0x1c2435, 1);
+    const graph = new ForceDirectedGraph(renderer);
+    scene.add(graph);
+    await graph.set({ nodes, links });
+    graph.sizeAttenuation = false;
+    graph.nodeScale = 18;
+    graph.linewidth = 3;
+    graph.linksInheritColor = true;
+    // A graph that starts paused must be pickable before its first update.
+
+    const pointer = new Vector2(0.15, 35 / 150);
+    const hit = await graph.intersectAsync(pointer, camera);
+    if (hit?.data.id !== 0 || Math.abs(hit.point.x + 70) > 0.001) {
+      throw Error(name + ' failed to pick the static node');
+    }
+
+    scene.visible = false;
+    if (await graph.intersectAsync(pointer, camera)) throw Error(name + ' picked a hidden group');
+    scene.visible = true;
+    graph.visible = false;
+    if (await graph.intersectAsync(pointer, camera)) throw Error(name + ' picked a hidden graph');
+    graph.visible = true;
+    renderer.autoClearColor = renderer.autoClearDepth = false;
+    if (await graph.intersectAsync(new Vector2(0.01, 0.01), camera)) {
+      throw Error(name + ' reused an old hit');
+    }
+    if (renderer.autoClearColor || renderer.autoClearDepth) throw Error(name + ' changed clear settings');
+    renderer.autoClearColor = renderer.autoClearDepth = true;
+
+    if (renderer.isWebGPURenderer) {
+      renderer.setPixelRatio(2);
+      renderer.setViewport(40, 30, 180, 135);
+      const pick = (dx) => graph.intersectAsync(new Vector2((67 + dx) / 360, 61.5 / 270), camera);
+      // A radius of 9 drawing-buffer pixels covers 4.5 CSS pixels at DPR 2.
+      if ((await pick(3))?.data.id !== 0 || await pick(6)) throw Error(name + ' missed the pick radius');
+      // Sample the horizontal link at its midpoint inside an offset viewport.
+      // A full-frame distance calculation incorrectly discards this pixel.
+      const target = new RenderTarget(360, 270);
+      target.viewport.set(40, 30, 180, 135);
+      renderer.setRenderTarget(target);
+      renderer.render(scene, camera);
+      renderer.setRenderTarget(null);
+      const row = renderer.backend.isWebGLBackend ? 270 - 62 : 61;
+      const pixel = await renderer.readRenderTargetPixelsAsync(target, 130, row, 1, 1);
+      target.dispose();
+      if (Math.min(pixel[0], pixel[1]) < 50) throw Error(name + ' lost a viewport link');
+      renderer.setPixelRatio(1);
+      renderer.setSize(360, 270, false);
+    }
+
+    graph.update(0).update(16);
+    renderer.render(scene, camera);
+    graph.is2D = true;
+    graph.pinStrength = 0.5;
+    graph.alpha = 0.6;
+    graph.beginning = 0.2;
+    if (await graph.intersectAsync(pointer, camera)) throw Error(name + ' picked a hidden node');
+    for (let i = 0; i < 12; i++) graph.update(32 + i * 16);
+    graph.beginning = 0;
+    nodes[0].label = 'Static';
+    graph.labelColor.set(0xffffff);
+    await graph.refreshLabels();
+    graph.labels.fontSize = 7;
+
+    // Only the static node has a label. Its view depth is 100 even with
+    // orthographic projection. Change the fog without rebuilding the graph.
+    const ctx = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+    ctx.canvas.width = 360;
+    ctx.canvas.height = 270;
+    graph.points.visible = graph.links.visible = false;
+    renderer.setClearColor(0x000000, 1);
+    function expectLabel(visible, description) {
+      renderer.render(scene, camera);
+      ctx.drawImage(renderer.domElement, 0, 0);
+      const pixels = ctx.getImageData(0, 0, 360, 270).data;
+      if (pixels.some((v, i) => i % 4 === 0 && v > 8) !== visible) {
+        throw Error(name + ' failed label visibility with ' + description);
+      }
+    }
+    scene.fog = new Fog(0, 50, 150);
+    expectLabel(true, '50% fog');
+    scene.fog.far = 140;
+    expectLabel(false, 'more than 50% fog');
+    scene.fog = new FogExp2(0, 0.009);
+    expectLabel(false, 'exponential fog');
+    scene.fog.density = 0;
+    expectLabel(true, 'zero fog density');
+    scene.fog = null;
+    expectLabel(true, 'no fog');
+    graph.points.visible = graph.links.visible = true;
+    renderer.setClearColor(0x1c2435, 1);
+    renderer.render(scene, camera);
+
+    const positions = await Promise.all(nodes.map(({ id }) => graph.getPositionFromIndexAsync(id)));
+    if (positions[1].x === 70) throw Error(name + ' did not advance');
+    const figure = document.createElement('figure');
+    figure.textContent = name;
+    figure.append(renderer.domElement);
+    document.querySelector('main').append(figure);
+    return positions;
+  }
+
+  try {
+    const reference = await check(new WebGLRenderer(), 'WebGLRenderer');
+    const gpu = new WebGPURenderer();
+    await gpu.init();
+    const native = gpu.backend.isWebGPUBackend;
+    const runs = [[new WebGPURenderer({ forceWebGL: true }), 'WebGPURenderer · WebGL 2']];
+    if (native) runs.push([gpu, 'WebGPURenderer · WebGPU']);
+    else await gpu.dispose();
+    for (const [renderer, name] of runs) {
+      const positions = await check(renderer, name);
+      positions.forEach((p, i) => {
+        if (!(p.distanceTo(reference[i]) < 0.001)) throw Error(name + ' diverged at node ' + i);
+      });
+    }
+    output.textContent = 'Simulation and picking passed.' +
+      (native ? '' : ' Native WebGPU unavailable. Only WebGL paths were checked.');
+  } catch (error) {
+    output.textContent = error.message;
+    throw error;
+  }
+</script>
+</html>
