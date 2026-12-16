@@ -581,6 +581,13 @@ declare module '@jonobr1/force-directed-graph' {
   export type ForceDirectedGraphUniforms =
     ForceDirectedGraphTypes.ForceDirectedGraphUniforms;
 
+  // Structural so WebGL users can keep Three typings predating three/webgpu.
+  export type GraphRenderer = WebGLRenderer | {
+    readonly isWebGPURenderer: boolean;
+    init(): Promise<unknown>;
+    domElement: HTMLCanvasElement | OffscreenCanvas;
+  };
+
   export class ForceDirectedGraph<
     N extends NodeData = NodeData,
     L extends LinkData = LinkData,
@@ -588,7 +595,7 @@ declare module '@jonobr1/force-directed-graph' {
     static getPotSize: typeof import('@jonobr1/force-directed-graph/math').getPotSize;
     static readonly Properties: readonly string[];
 
-    constructor(renderer: WebGLRenderer, data?: GraphData<N, L>);
+    constructor(renderer: GraphRenderer, data?: GraphData<N, L>);
 
     ready: boolean;
 
@@ -596,12 +603,19 @@ declare module '@jonobr1/force-directed-graph' {
     getLabelParseOptions(): ForceDirectedGraphTypes.ResolvedLabelParseOptions;
     refreshLabels(): Promise<import('@jonobr1/force-directed-graph/labels').Labels | null>;
     update(time: number): this;
+    /** Synchronous readback for WebGLRenderer. */
     intersect(
       pointer: Vector2,
       camera: Camera,
     ): { point: Vector3; data: N } | null;
+    intersectAsync(
+      pointer: Vector2,
+      camera: Camera,
+    ): Promise<{ point: Vector3; data: N } | null>;
     getTexture(name: 'positions' | 'velocities'): Texture;
+    /** Synchronous readback for WebGLRenderer. */
     getPositionFromIndex(index: number): Vector3 | undefined;
+    getPositionFromIndexAsync(index: number): Promise<Vector3 | undefined>;
     setPointColorById(id: NodeId, css: ColorRepresentation): void;
     setPointColorFromIndex(index: number, css: ColorRepresentation): void;
     updateLinksColors(): Promise<boolean>;
@@ -691,7 +705,7 @@ declare module '@jonobr1/force-directed-graph' {
       | typeof MultiplyBlending
       | typeof CustomBlending;
 
-    get points(): import('@jonobr1/force-directed-graph/points').Points | undefined;
+    get points(): import('@jonobr1/force-directed-graph/points').Points | import('three').Mesh | undefined;
     get links(): import('@jonobr1/force-directed-graph/links').Links | undefined;
     get labels(): import('@jonobr1/force-directed-graph/labels').Labels | null;
     get uniforms(): ForceDirectedGraphUniforms;

@@ -26,6 +26,61 @@ npm install --save three @jonobr1/force-directed-graph
 import { ForceDirectedGraph } from '@jonobr1/force-directed-graph';
 ```
 
+### WebGPU and WebGL
+
+Pass the renderer that draws your scene. The graph selects its implementation
+automatically. With `WebGPURenderer`, `set()` awaits renderer initialization
+and loads Three's node materials for the simulation and drawing. This also
+works when Three selects its WebGL 2 fallback. With `WebGLRenderer`, the graph
+keeps its existing GLSL shaders and `GPUComputationRenderer`.
+
+```js
+import { PerspectiveCamera, Scene } from 'three';
+import { WebGPURenderer } from 'three/webgpu';
+import { ForceDirectedGraph } from '@jonobr1/force-directed-graph';
+
+const renderer = new WebGPURenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+document.body.append(renderer.domElement);
+
+const scene = new Scene();
+const camera = new PerspectiveCamera(50, innerWidth / innerHeight, 0.1, 1000);
+camera.position.z = 40;
+const graph = new ForceDirectedGraph(renderer);
+scene.add(graph);
+await graph.set({
+  nodes: [{ id: 'a', color: '#73deff' }, { id: 'b', color: '#ff9773' }],
+  links: [{ source: 'a', target: 'b' }],
+});
+
+renderer.setAnimationLoop((time) => {
+  graph.update(time);
+  renderer.render(scene, camera);
+});
+```
+
+Use the same Three version for all imports. WebGPU was tested with Three
+0.186.1. For browser import maps, keep `three` pointing to `three.module.js`,
+map `three/webgpu` to `three.webgpu.js`, and map `three/examples/` to the
+package's examples directory. When copying build files, keep `webgpu.mjs`
+next to the graph bundle. No additional packages are required.
+
+- For portable picking, use `await graph.intersectAsync(pointer, camera)`.
+  Pass a `Vector2` with coordinates in [0, 1] from the canvas's top left.
+  The result is `{ point, data }` or `null`.
+- Use `await graph.getPositionFromIndexAsync(index)` to read a node's local
+  position. The synchronous versions of both methods require `WebGLRenderer`.
+- `getTexture('positions')` and `getTexture('velocities')` return the current
+  textures. Fetch them again after each update when sampling them yourself.
+- WebGPU draws variable-sized points as instanced quads. Use the graph's
+  color methods for edits. The node materials follow Three's output color
+  conversion, so colors can appear brighter than in the WebGL shaders.
+
+For a local comparison run `npm run dev` and open
+[the renderer check](http://localhost:8080/utils/check-renderers.html).
+It checks node motion, 2D mode, picking and the WebGL 2 fallback with the
+built package. The page reports when native WebGPU is unavailable.
+
 ### React and React Three Fiber
 
 ```javascript
@@ -36,7 +91,7 @@ import { ForceDirectedGraph as ReactGraph } from '@jonobr1/force-directed-graph/
 import { ForceDirectedGraph as FiberGraph } from '@jonobr1/force-directed-graph/r3f';
 ```
 
-Complete examples are available for [standalone React](https://codepen.io/editor/jonobr1/pen/01a12ec1-67b9-7879-a742-15edd45e640f) and [React Three Fiber](https://codepen.io/editor/jonobr1/pen/01a12ea8-2144-7352-bf83-e21e171b7a71).
+See [React renderer setup](docs/react.md#webgpu) for WebGPU. Complete examples are available for [standalone React](https://codepen.io/editor/jonobr1/pen/01a12ec1-67b9-7879-a742-15edd45e640f) and [React Three Fiber](https://codepen.io/editor/jonobr1/pen/01a12ea8-2144-7352-bf83-e21e171b7a71).
 
 ### Data Schema (`constructor` and `set`)
 

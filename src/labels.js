@@ -742,8 +742,8 @@ function configureAtlasTexture(texture, options = {}) {
 }
 
 class Labels extends Mesh {
-  constructor({ geometry, texture, entries, fontFamily }, uniforms) {
-    const material = new ShaderMaterial({
+  constructor({ geometry, texture, entries, fontFamily }, uniforms, nodeMaterial) {
+    const material = nodeMaterial ?? new ShaderMaterial({
       uniforms: {
         ...UniformsLib.fog,
         ...{

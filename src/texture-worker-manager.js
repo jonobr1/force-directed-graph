@@ -71,7 +71,7 @@ class TextureWorkerManager {
       // Wait for worker to be ready
       await new Promise((resolve) => {
         const checkReady = () => {
-          if (this.isWorkerReady) {
+          if (!this.worker || this.isWorkerReady) {
             resolve();
           } else {
             setTimeout(checkReady, 50);
@@ -82,7 +82,7 @@ class TextureWorkerManager {
         checkReady();
       });
       
-      return true;
+      return this.isWorkerReady;
     } catch (error) {
       console.warn('Failed to initialize texture worker:', error);
       return false;

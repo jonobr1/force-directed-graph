@@ -33,7 +33,7 @@ vi.mock('../index.js', async () => {
     set = vi.fn(async () => { this.ready = true; });
     update = vi.fn();
     dispose = vi.fn();
-    constructor() { super(); mocks.graphs.push(this); }
+    constructor(renderer) { super(); this.renderer = renderer; mocks.graphs.push(this); }
   } };
 });
 import { ForceDirectedGraph } from './index.js';
@@ -51,6 +51,34 @@ afterEach(async () => {
 });
 
 describe('standalone React component', () => {
+  it('uses the supplied renderer and starts only the live WebGPU loop after init', async () => {
+    host = document.createElement('div');
+    root = createRoot(host);
+    const { WebGLRenderer } = await import('three');
+    let started = false;
+    let resolve;
+    const pending = new Promise((done) => { resolve = done; });
+    const createRenderer = vi.fn(() => Object.assign(new WebGLRenderer(), {
+      isWebGPURenderer: true, init: () => pending, hasInitialized: () => started,
+    }));
+    const ref = createRef();
+    await act(async () => root.render(h(StrictMode, null,
+      h(ForceDirectedGraph, { data, ref, createRenderer }))));
+    const [retired, active] = mocks.renderers;
+    expect(createRenderer).toHaveBeenCalledWith({ alpha: true, antialias: true });
+    expect(ref.current.renderer).toBe(active);
+    expect(active.setAnimationLoop).not.toHaveBeenCalled();
+    await act(async () => { started = true; resolve(); });
+    expect(retired.setAnimationLoop).not.toHaveBeenCalled();
+    expect(retired.dispose).toHaveBeenCalledOnce();
+    active.loop(500);
+    expect(ref.current.update).toHaveBeenCalledWith(500);
+    await act(async () => root.unmount());
+    root = null;
+    expect(active.loop).toBeNull();
+    expect(active.dispose).toHaveBeenCalledOnce();
+  });
+
   it('survives StrictMode, updates props, pauses, resizes, and cleans up', async () => {
     const observers = [];
     vi.stubGlobal('ResizeObserver', class {

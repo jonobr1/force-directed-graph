@@ -1,6 +1,8 @@
+var __create = Object.create;
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
 var __getOwnPropNames = Object.getOwnPropertyNames;
+var __getProtoOf = Object.getPrototypeOf;
 var __hasOwnProp = Object.prototype.hasOwnProperty;
 var __export = (target, all) => {
   for (var name in all)
@@ -14,6 +16,14 @@ var __copyProps = (to, from, except, desc) => {
   }
   return to;
 };
+var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+  // If the importer is in node compatibility mode or this is not an ESM
+  // file that has been converted to a CommonJS file using a Babel-
+  // compatible transform (i.e. "__esModule" has not been set), then set
+  // "default" to the CommonJS "module.exports" for node compatibility.
+  isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+  mod
+));
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
 // src/react/index.js
@@ -2693,8 +2703,8 @@ function configureAtlasTexture(texture, options = {}) {
   return texture;
 }
 var Labels = class extends import_three7.Mesh {
-  constructor({ geometry, texture, entries, fontFamily }, uniforms) {
-    const material = new import_three7.ShaderMaterial({
+  constructor({ geometry, texture, entries, fontFamily }, uniforms, nodeMaterial) {
+    const material = nodeMaterial ?? new import_three7.ShaderMaterial({
       uniforms: {
         ...import_three7.UniformsLib.fog,
         ...{
@@ -3634,7 +3644,7 @@ var TextureWorkerManager = class {
       };
       await new Promise((resolve) => {
         const checkReady = () => {
-          if (this.isWorkerReady) {
+          if (!this.worker || this.isWorkerReady) {
             resolve();
           } else {
             setTimeout(checkReady, 50);
@@ -3643,7 +3653,7 @@ var TextureWorkerManager = class {
         this.worker.postMessage({ type: "init" });
         checkReady();
       });
-      return true;
+      return this.isWorkerReady;
     } catch (error) {
       console.warn("Failed to initialize texture worker:", error);
       return false;
@@ -3818,12 +3828,15 @@ function buildLinkTextureData(preparedLinks, nodeAmount, size2) {
   };
 }
 function disposeGraphData(graph) {
-  const { gpgpu, textures } = graph.userData;
+  const { gpgpu, textures, webgpu } = graph.userData;
+  webgpu?.dispose();
+  graph.userData.webgpu = null;
   for (const child of [...graph.children]) {
     graph.remove(child);
-    if (typeof child.dispose === "function") {
+    if (child.dispose && child.dispose !== import_three9.Object3D.prototype.dispose) {
       child.dispose();
     } else {
+      child.dispose?.();
       child.geometry?.dispose();
       child.material?.uniforms?.textureAtlas?.value?.dispose();
       child.material?.dispose();
@@ -3834,15 +3847,21 @@ function disposeGraphData(graph) {
       variable.material.dispose();
     }
     gpgpu.dispose();
+    graph.userData.gpgpu = null;
+    graph.userData.variables = null;
+  } else {
+    textures?.positions?.dispose();
+    textures?.velocities?.dispose();
   }
   textures?.links?.dispose();
   textures?.linkRanges?.dispose();
   textures?.targetPositions?.dispose();
+  graph.userData.textures = null;
 }
 var ForceDirectedGraph = class extends import_three9.Group {
   ready = false;
   /**
-   * @param {THREE.WebGLRenderer} renderer - the three.js renderer referenced to create the render targets
+   * @param {THREE.WebGLRenderer|THREE.WebGPURenderer} renderer - the three.js renderer referenced to create the render targets
    * @param {Object} [data] - optional data to automatically set the data of the graph
    */
   constructor(renderer, data) {
@@ -3889,7 +3908,7 @@ var ForceDirectedGraph = class extends import_three9.Group {
       labelOffset: { value: new import_three9.Vector2(0, 0) }
     };
     this.userData.labelFontFamily = DEFAULT_LABEL_FONT_FAMILY;
-    this.userData.hit = new Hit(this);
+    this.userData.hit = renderer?.isWebGPURenderer ? null : new Hit(this);
     this.userData.workerManager = new TextureWorkerManager();
     if (data) {
       this.set(data).catch((error) => {
@@ -3934,46 +3953,50 @@ var ForceDirectedGraph = class extends import_three9.Group {
    * @description Set the data to an instance of force directed graph. Because of the potential large amount of data this function runs on a request animation frame and returns a promise (or a passed callback) to give indication when the graph is ready to be rendered.
    * @returns {Promise} Resolves when ready; rejects with the original loading error.
    */
-  set(data, callback) {
+  async set(data, callback) {
     const scope = this;
-    let { gpgpu, registry, renderer, uniforms } = this.userData;
+    const { registry, renderer, uniforms } = this.userData;
     let packedLinkAmount = 0;
     this.ready = false;
     this.userData.data = data;
     registry.clear();
     disposeGraphData(this);
     this.userData.labels = null;
+    this.userData.labelRefreshToken = (this.userData.labelRefreshToken || 0) + 1;
     const size2 = getPotSize(Math.max(data.nodes.length, data.links.length * 2));
     uniforms.size.value = size2;
-    gpgpu = new GPUComputationRenderer(size2, size2, renderer);
-    const textures = {
-      positions: gpgpu.createTexture(),
-      velocities: gpgpu.createTexture(),
-      links: gpgpu.createTexture(),
-      linkRanges: gpgpu.createTexture(),
-      targetPositions: gpgpu.createTexture()
-    };
-    const variables = {
-      positions: gpgpu.addVariable(
-        "texturePositions",
-        simulation_default.positions,
-        textures.positions
-      ),
-      velocities: gpgpu.addVariable(
-        "textureVelocities",
-        simulation_default.velocities,
-        textures.velocities
-      )
-    };
-    this.userData.gpgpu = gpgpu;
-    this.userData.variables = variables;
-    this.userData.textures = textures;
-    return register().then(fill).then(setup).then(generate).then(complete);
-    function register() {
-      return each(data.nodes, (node, i) => {
-        registry.set(i, node);
-      });
+    function createTexture() {
+      const texture = new import_three9.DataTexture(
+        new Float32Array(size2 * size2 * 4),
+        size2,
+        size2,
+        import_three9.RGBAFormat,
+        import_three9.FloatType
+      );
+      texture.needsUpdate = true;
+      return texture;
     }
+    const textures = {
+      positions: createTexture(),
+      velocities: createTexture(),
+      links: createTexture(),
+      linkRanges: createTexture(),
+      targetPositions: createTexture()
+    };
+    this.userData.textures = textures;
+    const isCurrent = () => scope.userData.textures === textures;
+    await each(data.nodes, (node, i) => {
+      if (isCurrent()) registry.set(i, node);
+    });
+    if (!isCurrent()) return;
+    await fill();
+    if (!isCurrent()) return;
+    await setup();
+    if (!isCurrent()) return;
+    await generate();
+    if (!isCurrent()) return;
+    this.ready = true;
+    callback?.();
     async function fill() {
       const { workerManager } = scope.userData;
       const preparedLinks = data.links.map((link2) => {
@@ -4005,6 +4028,7 @@ var ForceDirectedGraph = class extends import_three9.Group {
       scope.userData.nodeAdjacency = nodeAdjacency;
       if (!workerManager.isReady()) {
         await workerManager.init();
+        if (!isCurrent()) return;
       }
       if (workerManager.isReady()) {
         try {
@@ -4079,92 +4103,123 @@ var ForceDirectedGraph = class extends import_three9.Group {
         textures.targetPositions.image.data[i + 3] = hasTarget;
       }
     }
-    function setup() {
-      return new Promise((resolve, reject) => {
-        gpgpu.setVariableDependencies(variables.positions, [
-          variables.positions,
-          variables.velocities
-        ]);
-        gpgpu.setVariableDependencies(variables.velocities, [
-          variables.velocities,
-          variables.positions
-        ]);
-        variables.positions.material.uniforms.is2D = uniforms.is2D;
-        variables.positions.material.uniforms.timeStep = uniforms.timeStep;
-        variables.velocities.material.uniforms.alpha = uniforms.alpha;
-        variables.velocities.material.uniforms.is2D = uniforms.is2D;
-        variables.velocities.material.uniforms.size = uniforms.size;
-        variables.velocities.material.uniforms.time = uniforms.time;
-        variables.velocities.material.uniforms.nodeRadius = uniforms.nodeRadius;
-        variables.velocities.material.uniforms.nodeAmount = {
-          value: data.nodes.length
-        };
-        variables.velocities.material.uniforms.uBeginning = uniforms.uBeginning;
-        variables.velocities.material.uniforms.uEnding = uniforms.uEnding;
-        uniforms.uNodeAmount.value = data.nodes.length;
-        variables.velocities.material.uniforms.edgeAmount = {
-          value: packedLinkAmount
-        };
-        variables.velocities.material.uniforms.maxSpeed = uniforms.maxSpeed;
-        variables.velocities.material.uniforms.timeStep = uniforms.timeStep;
-        variables.velocities.material.uniforms.damping = uniforms.damping;
-        variables.velocities.material.uniforms.repulsion = uniforms.repulsion;
-        variables.velocities.material.uniforms.textureLinks = {
-          value: textures.links
-        };
-        variables.velocities.material.uniforms.textureLinkRanges = {
-          value: textures.linkRanges
-        };
-        variables.velocities.material.uniforms.springLength = uniforms.springLength;
-        variables.velocities.material.uniforms.stiffness = uniforms.stiffness;
-        variables.velocities.material.uniforms.gravity = uniforms.gravity;
-        variables.velocities.material.uniforms.pinStrength = uniforms.pinStrength;
-        variables.velocities.material.uniforms.textureTargetPositions = {
-          value: textures.targetPositions
-        };
-        variables.positions.wrapS = variables.positions.wrapT = import_three9.RepeatWrapping;
-        variables.velocities.wrapS = variables.velocities.wrapT = import_three9.RepeatWrapping;
-        const error = gpgpu.init();
-        if (error) {
-          reject(error);
-        } else {
-          resolve();
-        }
-      });
+    async function setup() {
+      uniforms.uNodeAmount.value = data.nodes.length;
+      scope.userData.packedLinkAmount = packedLinkAmount;
+      if (renderer.isWebGPURenderer) {
+        const { WebGPUGraph } = await import("./webgpu.mjs");
+        await renderer.init();
+        if (!isCurrent()) return;
+        const backend = new WebGPUGraph(renderer, textures, uniforms);
+        scope.userData.webgpu = backend;
+        backend.init();
+        return;
+      }
+      const gpgpu = new GPUComputationRenderer(size2, size2, renderer);
+      const variables = {
+        positions: gpgpu.addVariable(
+          "texturePositions",
+          simulation_default.positions,
+          textures.positions
+        ),
+        velocities: gpgpu.addVariable(
+          "textureVelocities",
+          simulation_default.velocities,
+          textures.velocities
+        )
+      };
+      scope.userData.gpgpu = gpgpu;
+      scope.userData.variables = variables;
+      gpgpu.setVariableDependencies(variables.positions, [
+        variables.positions,
+        variables.velocities
+      ]);
+      gpgpu.setVariableDependencies(variables.velocities, [
+        variables.velocities,
+        variables.positions
+      ]);
+      variables.positions.material.uniforms.is2D = uniforms.is2D;
+      variables.positions.material.uniforms.timeStep = uniforms.timeStep;
+      variables.velocities.material.uniforms.alpha = uniforms.alpha;
+      variables.velocities.material.uniforms.is2D = uniforms.is2D;
+      variables.velocities.material.uniforms.size = uniforms.size;
+      variables.velocities.material.uniforms.time = uniforms.time;
+      variables.velocities.material.uniforms.nodeRadius = uniforms.nodeRadius;
+      variables.velocities.material.uniforms.nodeAmount = {
+        value: data.nodes.length
+      };
+      variables.velocities.material.uniforms.uBeginning = uniforms.uBeginning;
+      variables.velocities.material.uniforms.uEnding = uniforms.uEnding;
+      variables.velocities.material.uniforms.edgeAmount = {
+        value: packedLinkAmount
+      };
+      variables.velocities.material.uniforms.maxSpeed = uniforms.maxSpeed;
+      variables.velocities.material.uniforms.timeStep = uniforms.timeStep;
+      variables.velocities.material.uniforms.damping = uniforms.damping;
+      variables.velocities.material.uniforms.repulsion = uniforms.repulsion;
+      variables.velocities.material.uniforms.textureLinks = {
+        value: textures.links
+      };
+      variables.velocities.material.uniforms.textureLinkRanges = {
+        value: textures.linkRanges
+      };
+      variables.velocities.material.uniforms.springLength = uniforms.springLength;
+      variables.velocities.material.uniforms.stiffness = uniforms.stiffness;
+      variables.velocities.material.uniforms.gravity = uniforms.gravity;
+      variables.velocities.material.uniforms.pinStrength = uniforms.pinStrength;
+      variables.velocities.material.uniforms.textureTargetPositions = {
+        value: textures.targetPositions
+      };
+      variables.positions.wrapS = variables.positions.wrapT = import_three9.RepeatWrapping;
+      variables.velocities.wrapS = variables.velocities.wrapT = import_three9.RepeatWrapping;
+      const error = gpgpu.init();
+      if (error) throw error;
     }
-    function generate() {
-      let points2;
-      return Points.parse(size2, data).then((geometry) => {
-        points2 = new Points(geometry, uniforms);
-      }).then(() => Links.parse(points2, data)).then((geometry) => {
-        const links2 = new Links(geometry, uniforms);
-        scope.add(points2, links2);
-        points2.renderOrder = links2.renderOrder + 1;
-        scope.userData.hit.inherit(points2);
-      }).then(() => Labels.parse(size2, data, scope.getLabelParseOptions())).then((result) => {
-        if (result) {
-          const labels2 = new Labels(result, uniforms);
-          scope.userData.labels = labels2;
-          labels2.renderOrder = points2.renderOrder + 1;
-          scope.add(labels2);
-        }
-      });
-    }
-    function complete() {
-      scope.ready = true;
-      if (callback) {
-        callback();
+    async function generate() {
+      const { webgpu, hit: hit2 } = scope.userData;
+      const parsed = await Points.parse(size2, data);
+      const geometry = await Links.parse(parsed, data);
+      if (!isCurrent()) {
+        parsed.atlas.dispose();
+        parsed.geometry.dispose();
+        geometry.dispose();
+        return;
+      }
+      const points2 = webgpu ? webgpu.createPoints(parsed) : new Points(parsed, uniforms);
+      const links2 = webgpu ? webgpu.createLinks(geometry) : new Links(geometry, uniforms);
+      scope.add(points2, links2);
+      points2.renderOrder = links2.renderOrder + 1;
+      hit2?.inherit(points2);
+      const result = await Labels.parse(size2, data, scope.getLabelParseOptions());
+      if (!result) return;
+      if (isCurrent()) {
+        scope.addLabels(result);
+      } else {
+        result.texture.dispose();
+        result.geometry.dispose();
       }
     }
   }
+  addLabels(result) {
+    const { uniforms, webgpu } = this.userData;
+    const labels2 = new Labels(
+      result,
+      uniforms,
+      webgpu?.createLabelMaterial(result)
+    );
+    labels2.renderOrder = this.points.renderOrder + 1;
+    this.userData.labels = labels2;
+    this.add(labels2);
+    return labels2;
+  }
   getLabelParseOptions() {
-    const { nodeAdjacency, nodeDegrees, labelFontFamily, uniforms, renderer } = this.userData;
+    const { nodeAdjacency, nodeDegrees, labelFontFamily, renderer } = this.userData;
     return {
       adjacency: nodeAdjacency || [],
       degrees: nodeDegrees || [],
       fontFamily: labelFontFamily,
-      maxTextureSize: renderer?.capabilities?.maxTextureSize || 16384,
-      useMipmaps: renderer?.capabilities?.isWebGL2 === true
+      maxTextureSize: renderer?.capabilities?.maxTextureSize || renderer?.backend?.device?.limits?.maxTextureDimension2D || 16384,
+      useMipmaps: renderer?.isWebGPURenderer === true || renderer?.capabilities?.isWebGL2 === true
     };
   }
   refreshLabels() {
@@ -4204,10 +4259,7 @@ var ForceDirectedGraph = class extends import_three9.Group {
         this.userData.labels = null;
         return null;
       }
-      const nextLabels = new Labels(result, uniforms);
-      nextLabels.renderOrder = this.points.renderOrder + 1;
-      this.userData.labels = nextLabels;
-      this.add(nextLabels);
+      const nextLabels = this.addLabels(result);
       if (this.userData.variables?.positions) {
         nextLabels.material.uniforms.texturePositions.value = this.getTexture("positions");
       }
@@ -4223,14 +4275,18 @@ var ForceDirectedGraph = class extends import_three9.Group {
     if (!this.ready) {
       return this;
     }
-    const { gpgpu, renderer, textures, variables, uniforms } = this.userData;
+    const { gpgpu, renderer, textures, uniforms, webgpu } = this.userData;
     uniforms.alpha.value *= uniforms.decay.value;
-    variables.velocities.material.uniforms.time.value = time / 1e3;
-    gpgpu.compute();
+    uniforms.time.value = time / 1e3;
     renderer.getSize(size);
     renderer.getDrawingBufferSize(drawingBufferSize);
     uniforms.resolution.value.copy(drawingBufferSize);
     uniforms.pixelRatio.value = size.x > 0 ? drawingBufferSize.x / size.x : 1;
+    if (webgpu) {
+      webgpu.compute();
+      return this;
+    }
+    gpgpu.compute();
     const texture = this.getTexture("positions");
     for (let i = 0; i < this.children.length; i++) {
       const child = this.children[i];
@@ -4249,6 +4305,9 @@ var ForceDirectedGraph = class extends import_three9.Group {
    */
   intersect(pointer, camera) {
     const { hit: hit2, renderer } = this.userData;
+    if (renderer.isWebGPURenderer) {
+      throw new Error("WebGPURenderer requires intersectAsync(pointer, camera).");
+    }
     renderer.getSize(size);
     hit2.setSize(size.x, size.y);
     hit2.compute(renderer, camera);
@@ -4277,13 +4336,35 @@ var ForceDirectedGraph = class extends import_three9.Group {
       data: this.userData.data.nodes[index]
     };
   }
+  async intersectAsync(pointer, camera) {
+    if (!this.ready) return null;
+    const { webgpu, data } = this.userData;
+    if (!webgpu) {
+      const hit3 = this.intersect(pointer, camera);
+      return hit3 && { data: hit3.data, point: hit3.point.clone() };
+    }
+    const hit2 = await webgpu.pick(pointer, camera, this.points);
+    if (!hit2 || this.userData.webgpu !== webgpu || !data.nodes[hit2.index]) return null;
+    return { point: hit2.point, data: data.nodes[hit2.index] };
+  }
+  async getPositionFromIndexAsync(index) {
+    if (!this.ready || !Number.isInteger(index) || index < 0 || index >= this.nodeCount) return;
+    const { webgpu } = this.userData;
+    if (!webgpu) return this.getPositionFromIndex(index)?.clone();
+    const point = await webgpu.readPosition(index);
+    if (this.userData.webgpu === webgpu) return point;
+  }
   getTexture(name) {
-    const { gpgpu, variables } = this.userData;
+    const { gpgpu, variables, webgpu } = this.userData;
+    if (webgpu) return webgpu.current[name].texture;
     return gpgpu.getCurrentRenderTarget(variables[name]).texture;
   }
   getPositionFromIndex(i) {
     const { points: points2, size: size2 } = this;
     const { gpgpu, renderer, variables } = this.userData;
+    if (renderer?.isWebGPURenderer) {
+      throw new Error("WebGPURenderer requires getPositionFromIndexAsync(index).");
+    }
     if (!points2 || !renderer || !size2) {
       console.warn(
         "Force Directed Graph:",
@@ -4587,12 +4668,10 @@ var ForceDirectedGraph = class extends import_three9.Group {
     return this.userData.uniforms;
   }
   get nodeCount() {
-    const { variables } = this.userData;
-    return variables.velocities.material.uniforms.nodeAmount.value;
+    return this.userData.uniforms.uNodeAmount.value;
   }
   get edgeCount() {
-    const { variables } = this.userData;
-    return variables.velocities.material.uniforms.edgeAmount.value;
+    return this.userData.packedLinkAmount;
   }
   /**
    * Get performance information about texture processing
@@ -4689,6 +4768,7 @@ var EMPTY_OPTIONS = {};
 var CAMERA_POSITION = [0, 0, 250];
 var ForceDirectedGraph2 = (0, import_react.forwardRef)(function ForceDirectedGraph3({
   data,
+  createRenderer,
   options = EMPTY_OPTIONS,
   paused = false,
   controls = true,
@@ -4716,7 +4796,8 @@ var ForceDirectedGraph2 = (0, import_react.forwardRef)(function ForceDirectedGra
     let orbit;
     let observer;
     try {
-      renderer = new import_three11.WebGLRenderer({ antialias: true, alpha: true });
+      const parameters = { antialias: true, alpha: true };
+      renderer = createRenderer ? createRenderer(parameters) : new import_three11.WebGLRenderer(parameters);
       const scene = new import_three11.Scene();
       const camera = new import_three11.PerspectiveCamera(50, 1, 0.1, 1e4);
       orbit = new OrbitControls(camera, renderer.domElement);
@@ -4743,11 +4824,22 @@ var ForceDirectedGraph2 = (0, import_react.forwardRef)(function ForceDirectedGra
       }
       window.addEventListener("resize", state.resize);
       state.resize();
-      renderer.setAnimationLoop((time) => {
+      const animate = (time) => {
         if (!state.paused) controller.graph.update(time);
         if (orbit.enabled) orbit.update();
         renderer.render(scene, camera);
-      });
+      };
+      if (renderer.isWebGPURenderer) {
+        state.initializing = renderer.init().then(() => {
+          if (runtime.current === state) return renderer.setAnimationLoop(animate);
+        }).catch((error) => {
+          if (runtime.current === state && renderer.hasInitialized()) {
+            callbacks.current.onError?.(error);
+          }
+        });
+      } else {
+        renderer.setAnimationLoop(animate);
+      }
       setGraph(controller.graph);
     } catch (error) {
       callbacks.current.onError?.(error);
@@ -4757,19 +4849,23 @@ var ForceDirectedGraph2 = (0, import_react.forwardRef)(function ForceDirectedGra
       runtime.current = null;
       observer?.disconnect();
       if (state) window.removeEventListener("resize", state.resize);
-      renderer?.setAnimationLoop(null);
+      if (!renderer?.isWebGPURenderer || renderer.hasInitialized()) {
+        renderer?.setAnimationLoop(null);
+      }
       orbit?.dispose();
       renderer?.domElement.remove();
-      if (controller) controller.dispose().finally(() => renderer.dispose());
-      else renderer?.dispose();
+      const disposal = controller?.dispose();
+      Promise.all([disposal, state?.initializing]).then(() => {
+        if (!renderer?.isWebGPURenderer || renderer.hasInitialized()) renderer?.dispose();
+      });
     };
-  }, []);
+  }, [createRenderer]);
   (0, import_react.useEffect)(() => {
     runtime.current?.controller.configure(options);
-  }, [options]);
+  }, [createRenderer, options]);
   (0, import_react.useEffect)(() => {
     runtime.current?.controller.setData(data);
-  }, [data]);
+  }, [createRenderer, data]);
   (0, import_react.useEffect)(() => {
     const state = runtime.current;
     if (!state) return;
@@ -4778,14 +4874,14 @@ var ForceDirectedGraph2 = (0, import_react.forwardRef)(function ForceDirectedGra
     state.renderer.setClearColor(background ?? "#000000", background == null ? 0 : 1);
     state.renderer.setPixelRatio(pixelRatio ?? Math.min(window.devicePixelRatio || 1, 2));
     state.resize();
-  }, [paused, controls, background, pixelRatio]);
+  }, [createRenderer, paused, controls, background, pixelRatio]);
   (0, import_react.useEffect)(() => {
     const state = runtime.current;
     if (!state) return;
     state.camera.position.set(...cameraPosition);
     state.camera.lookAt(0, 0, 0);
     state.orbit.update();
-  }, [cameraPosition]);
+  }, [createRenderer, cameraPosition]);
   return (0, import_react.createElement)("div", {
     ...containerProps,
     ref: container,

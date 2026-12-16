@@ -8,9 +8,10 @@ import { createGraphController } from './graph-controller.js';
 const EMPTY_OPTIONS = {};
 const CAMERA_POSITION = [0, 0, 250];
 
-/** A self-contained WebGL canvas with optional OrbitControls. */
+/** A self-contained Three.js canvas with optional OrbitControls. */
 export const ForceDirectedGraph = forwardRef(function ForceDirectedGraph({
   data,
+  createRenderer,
   options = EMPTY_OPTIONS,
   paused = false,
   controls = true,
@@ -38,7 +39,8 @@ export const ForceDirectedGraph = forwardRef(function ForceDirectedGraph({
     let orbit;
     let observer;
     try {
-      renderer = new WebGLRenderer({ antialias: true, alpha: true });
+      const parameters = { antialias: true, alpha: true };
+      renderer = createRenderer ? createRenderer(parameters) : new WebGLRenderer(parameters);
       const scene = new Scene();
       const camera = new PerspectiveCamera(50, 1, 0.1, 10000);
       orbit = new OrbitControls(camera, renderer.domElement);
@@ -65,11 +67,25 @@ export const ForceDirectedGraph = forwardRef(function ForceDirectedGraph({
       }
       window.addEventListener('resize', state.resize);
       state.resize();
-      renderer.setAnimationLoop((time) => {
+      const animate = (time) => {
         if (!state.paused) controller.graph.update(time);
         if (orbit.enabled) orbit.update();
         renderer.render(scene, camera);
-      });
+      };
+      // WebGPURenderer initializes asynchronously. An unmount (including
+      // StrictMode replay) can happen before its animation loop starts.
+      if (renderer.isWebGPURenderer) {
+        state.initializing = renderer.init().then(() => {
+          if (runtime.current === state) return renderer.setAnimationLoop(animate);
+        }).catch((error) => {
+          // graph.set reports renderer initialization failures via onError.
+          if (runtime.current === state && renderer.hasInitialized()) {
+            callbacks.current.onError?.(error);
+          }
+        });
+      } else {
+        renderer.setAnimationLoop(animate);
+      }
       setGraph(controller.graph);
     } catch (error) {
       callbacks.current.onError?.(error);
@@ -80,17 +96,21 @@ export const ForceDirectedGraph = forwardRef(function ForceDirectedGraph({
       runtime.current = null;
       observer?.disconnect();
       if (state) window.removeEventListener('resize', state.resize);
-      renderer?.setAnimationLoop(null);
+      if (!renderer?.isWebGPURenderer || renderer.hasInitialized()) {
+        renderer?.setAnimationLoop(null);
+      }
       orbit?.dispose();
       renderer?.domElement.remove();
       // A load may still be using this renderer after React removes the canvas.
-      if (controller) controller.dispose().finally(() => renderer.dispose());
-      else renderer?.dispose();
+      const disposal = controller?.dispose();
+      Promise.all([disposal, state?.initializing]).then(() => {
+        if (!renderer?.isWebGPURenderer || renderer.hasInitialized()) renderer?.dispose();
+      });
     };
-  }, []);
+  }, [createRenderer]);
 
-  useEffect(() => { runtime.current?.controller.configure(options); }, [options]);
-  useEffect(() => { runtime.current?.controller.setData(data); }, [data]);
+  useEffect(() => { runtime.current?.controller.configure(options); }, [createRenderer, options]);
+  useEffect(() => { runtime.current?.controller.setData(data); }, [createRenderer, data]);
   useEffect(() => {
     const state = runtime.current;
     if (!state) return;
@@ -99,14 +119,14 @@ export const ForceDirectedGraph = forwardRef(function ForceDirectedGraph({
     state.renderer.setClearColor(background ?? '#000000', background == null ? 0 : 1);
     state.renderer.setPixelRatio(pixelRatio ?? Math.min(window.devicePixelRatio || 1, 2));
     state.resize();
-  }, [paused, controls, background, pixelRatio]);
+  }, [createRenderer, paused, controls, background, pixelRatio]);
   useEffect(() => {
     const state = runtime.current;
     if (!state) return;
     state.camera.position.set(...cameraPosition);
     state.camera.lookAt(0, 0, 0);
     state.orbit.update();
-  }, [cameraPosition]);
+  }, [createRenderer, cameraPosition]);
 
   return createElement('div', {
     ...containerProps,
