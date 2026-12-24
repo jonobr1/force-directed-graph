@@ -1,23 +1,35 @@
 # Force Directed Graph
 
-GPU supercharged attraction-graph visualizations for the web built on top of [Three.js](http://threejs.org). Importable as an ES6 module.
+Simulate and render 2D and 3D force-directed graphs on the GPU with
+[Three.js](https://threejs.org/). Add a graph to an existing scene or use
+the optional [React and React Three Fiber components](docs/react.md).
 
-1. 🧮 Simulation computed on GPU via render targets
-2. 🕸️ Accepts thousands of nodes and links
-3. 🎨 Configurable point and link colors
-4. 〰️ GPU-expanded antialiased line rendering with configurable width
-5. 📦 Single library dependent (Three.js)
-6. 🧩 Three.js scene compatible object
-7. 📝 Simple data schema to populate compatible with d3.js JSON samples
-8. 🧊 2d & 3d simulation modes
-9. 🦺 WASM workers to generate textures
+- Load thousands of nodes and links from D3-style JSON. Workers can use WebAssembly to prepare textures.
+- Style individual nodes with colors, sizes, images, and labels.
+- Draw antialiased links with adjustable widths, end caps, and color gradients.
 
 Visit the hosted [project page](https://jonobr1.com/force-directed-graph/) for a running demo.
 
+## What's new in 2.0
+
+**Upgrading from 1.x requires Three.js 0.180.0 or newer**, including WebGL-only
+apps. Use the same Three.js version for the core library, renderer, and addons.
+Your existing graph data, constructor, and update loop still work.
+
+- **WebGPU support.** Pass a `WebGPURenderer` to the graph, supply a
+  [React renderer factory](docs/react.md#webgpu), or use the renderer from
+  your Fiber Canvas. Three.js can fall back to WebGL 2.
+- **Picking and position reads.** Use `await graph.intersectAsync(pointer, camera)`
+  and `await graph.getPositionFromIndexAsync(index)` with either renderer.
+  The synchronous methods remain available with `WebGLRenderer`.
+- **Link endpoints.** Both renderers now [clip links to their own nodes](#link-endpoints)
+  using each node's projected size and image transparency. WebGL no longer
+  moves node centers toward the camera, so closer objects can pass in front.
+
 ## Usage
 
-```
-npm install --save three @jonobr1/force-directed-graph
+```sh
+npm install three @jonobr1/force-directed-graph@^2
 ```
 
 ### Import in ES6 environment
@@ -59,7 +71,6 @@ renderer.setAnimationLoop((time) => {
 });
 ```
 
-Use Three.js **0.180.0 or newer** and the same version for all imports.
 Bundlers resolve the lazy module's `three/webgpu` import even in WebGL-only
 applications. For browser import maps, keep `three` pointing to `three.module.js`,
 map `three/webgpu` to `three.webgpu.js`, and map `three/examples/` to the
@@ -69,18 +80,41 @@ next to the graph bundle. No additional packages are required.
 - For portable picking, use `await graph.intersectAsync(pointer, camera)`.
   Pass a `Vector2` with coordinates in [0, 1] from the canvas's top left.
   The result is `{ point, data }` or `null`.
-- Use `await graph.getPositionFromIndexAsync(index)` to read a node's local
-  position. The synchronous versions of both methods require `WebGLRenderer`.
+- `await graph.getPositionFromIndexAsync(index)` returns a node's position
+  in the graph's local coordinate system.
 - `getTexture('positions')` and `getTexture('velocities')` return the current
   textures. Fetch them again after each update when sampling them yourself.
 - WebGPU draws variable-sized points as instanced quads. Use the graph's
   color methods for edits. The node materials follow Three's output color
   conversion, so colors can appear brighter than in the WebGL shaders.
 
-For a local comparison run `npm run dev` and open
-[the renderer check](http://localhost:8080/utils/check-renderers.html).
-It checks node motion, 2D mode, picking and the WebGL 2 fallback with the
-built package. The page reports when native WebGPU is unavailable.
+### Link endpoints
+
+Clipping is automatic. A link stops at the visible edge of each attached
+node, even when the camera looks along the link. The two ends can have
+different sizes. With `sizeAttenuation` enabled, each end scales with its
+own distance from the camera.
+
+For an image node, opaque pixels cover the link, transparent holes reveal
+it, and partially transparent pixels blend over it. The same applies when
+you reduce `graph.opacity` with normal blending. Hiding `graph.points`
+shows the full links. Unrelated links and nodes keep their own depth.
+
+```js
+await graph.set({
+  nodes: [
+    { id: 'hub', size: 2, image: '/images/hub.png' },
+    { id: 'leaf', size: 0.75, color: '#73deff' },
+  ],
+  links: [{ source: 'hub', target: 'leaf' }],
+});
+graph.nodeScale = 16;
+graph.linewidth = 3;
+```
+
+Change `nodeScale`, `nodeRadius`, or `opacity` directly at runtime.
+After editing an individual node's `size` or `image`, call `await graph.set(data)`
+to reload the graph. Image URLs load asynchronously.
 
 ### React and React Three Fiber
 
@@ -156,7 +190,7 @@ type LinkData = {
 - `fdg.labels`: returns the labels mesh when labels exist, otherwise `null`.
 - `fdg.getPerformanceInfo()`: returns `{ workerSupported, workerReady, wasmReady, pendingRequests }`.
 
-### Load Script in HTML file:
+### Browser import map
 
 This example creates 512 nodes and links them randomly like big snakes.
 
@@ -171,9 +205,10 @@ This example creates 512 nodes and links them randomly like big snakes.
     <script type="importmap">
       {
         "imports": {
-          "three": "https://cdn.jsdelivr.net/npm/three/build/three.module.js",
-          "three/examples/jsm/misc/GPUComputationRenderer.js": "https://cdn.jsdelivr.net/npm/three/examples/jsm/misc/GPUComputationRenderer.js",
-          "@jonobr1/force-directed-graph": "https://cdn.jsdelivr.net/npm/@jonobr1/force-directed-graph/build/fdg.module.js"
+          "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+          "three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.webgpu.js",
+          "three/examples/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/",
+          "@jonobr1/force-directed-graph": "https://cdn.jsdelivr.net/npm/@jonobr1/force-directed-graph@2.0.0/build/fdg.module.js"
         }
       }
     </script>
@@ -240,7 +275,13 @@ This example creates 512 nodes and links them randomly like big snakes.
 </html>
 ```
 
-> [!WARNING]
-> Due to the reliance on the GPU compute rendering, this project is not built for node.js use.
+## Local renderer checks
+
+From a repository checkout, run `npm ci`, `npm run build`, and `npm run dev`.
+Open [the renderer check](http://localhost:8080/utils/check-renderers.html)
+to compare simulation, picking, label fog, and endpoint clipping on WebGL,
+the WebGL 2 fallback, and native WebGPU when available. The page tests
+variable sizes, transparent images, partial opacity, and foreground links.
+Rendering requires a browser with GPU support.
 
 A free and open source tool by [Jono Brandel](http://jono.fyi/)

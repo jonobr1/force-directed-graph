@@ -36,6 +36,7 @@ jobs:
             build/fdg.js
             build/fdg.module.js
             build/fdg.umd.js
+            build/webgpu.mjs
             build/texture-processor.wasm
             build/texture-processor.wasm.map
             build/texture-processor.wat
@@ -67,5 +68,6 @@ jobs:
             build/fdg.js \
             build/fdg.module.js \
             build/fdg.umd.js \
+            build/webgpu.mjs \
             build/texture-processor.wasm \
             "fdg-${TAG}.intoto.jsonl"
