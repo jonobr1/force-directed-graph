@@ -92,11 +92,11 @@ export class WebGPUGraph {
     return mesh(pointGeometry(geometry), pointMaterial(this, atlas));
   }
 
-  createLinks(geometry) {
+  createLinks(geometry, points) {
     // 'target' is a reserved identifier in WGSL.
     geometry.setAttribute('linkTarget', geometry.getAttribute('target'));
     geometry.deleteAttribute('target');
-    return mesh(geometry, linkMaterial(this));
+    return mesh(geometry, linkMaterial(this, points));
   }
 
   createLabelMaterial(result) {

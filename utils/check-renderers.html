@@ -28,9 +28,12 @@
   import { RenderTarget, WebGPURenderer } from 'three/webgpu';
   import { ForceDirectedGraph } from '../build/fdg.module.js';
 
+  import { checkEndpoints } from './check-endpoints.js';
+
   const output = document.querySelector('output');
 
   async function check(renderer, name) {
+    await checkEndpoints(renderer, name);
     const nodes = [
       [-70, 40, 0, '#fa8585'], [70, 40, 12, '#9eebba'], [0, -35, -30, '#829bff'],
       [40, 0, 0, '#ffda70'], [70, -50, 0, '#5accd6'],
@@ -156,7 +159,7 @@
         if (!(p.distanceTo(reference[i]) < 0.001)) throw Error(name + ' diverged at node ' + i);
       });
     }
-    output.textContent = 'Simulation and picking passed.' +
+    output.textContent = 'Simulation, picking and endpoint clipping passed.' +
       (native ? '' : ' Native WebGPU unavailable. Only WebGL paths were checked.');
   } catch (error) {
     output.textContent = error.message;

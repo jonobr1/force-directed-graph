@@ -4,7 +4,7 @@ import {
 } from 'three/webgpu';
 
 const {
-  Fn, attribute, cameraProjectionMatrix, ivec2, mix, modelViewMatrix,
+  Fn, If, attribute, cameraProjectionMatrix, ivec2, mix, modelViewMatrix,
   positionGeometry, screenDPR, smoothstep, viewportCoordinate, viewportSize,
   texture, textureLoad, uniform, uv, varying, vec2, vec3, vec4,
 } = TSL;
@@ -30,9 +30,30 @@ function scale(u, distance) {
   return mix(1, u.frustumSize.div(distance.max(0.001)), u.sizeAttenuation);
 }
 
-function diameter(u, view) {
-  return u.nodeRadius.mul(u.nodeScale).mul(attribute('pointSize', 'float'))
+function diameter(u, view, size = attribute('pointSize', 'float')) {
+  return u.nodeRadius.mul(u.nodeScale).mul(size)
     .mul(scale(u, view.z.negate()));
+}
+
+function circleCoverage(r) {
+  return smoothstep(r.fwidth().oneMinus(), 1, r).oneMinus();
+}
+
+// Custom vertex nodes displace the original geometry. Use the displaced
+// view-space Z for both passes when Three uses a logarithmic depth buffer.
+function logDepth(viewZ) {
+  return Fn(({ camera }) => {
+    const convert = camera.isPerspectiveCamera
+      ? TSL.viewZToLogarithmicDepth : TSL.viewZToOrthographicDepth;
+    return convert(viewZ, TSL.cameraNear, TSL.cameraFar);
+  })();
+}
+
+function atlasUV(atlas, key, local) {
+  const dims = atlas.dimensions;
+  const cell = vec2(key.mod(dims), key.div(dims).floor());
+  const coord = local.mul(vec2(0.5, -0.5)).add(0.5);
+  return cell.add(coord).div(dims);
 }
 
 function billboard(clip, pixels, visible) {
@@ -77,20 +98,18 @@ export function pointMaterial(graph, atlas) {
       r.greaterThan(1).discard();
       return varying(vec4(position, source.z));
     })());
+    if (graph.renderer.logarithmicDepthBuffer) hit.depthNode = logDepth(varying(view.z));
     hit.transparent = hit.fog = false;
     return hit;
   }
 
   const vertex = billboard(clip, corner.mul(diameter(u, view)).mul(0.5), visible);
   const result = material(vertex, Fn(() => {
-    let alpha = smoothstep(r.fwidth().oneMinus(), 1, r).oneMinus();
+    let alpha = circleCoverage(r);
     let color = tint(u.pointColor, u.pointsInheritColor);
     if (atlas.map.length) {
       const key = attribute('imageKey', 'float');
-      const dims = atlas.dimensions;
-      const cell = vec2(key.mod(dims), key.div(dims).floor());
-      const coord = varying(corner).mul(vec2(0.5, -0.5)).add(0.5);
-      const image = texture(atlas, cell.add(coord).div(dims));
+      const image = texture(atlas, atlasUV(atlas, key.round(), varying(corner)));
       const useImage = key.greaterThanEqual(0);
       color = color.mul(useImage.select(image.rgb, vec3(1)));
       alpha = useImage.select(image.a, alpha);
@@ -99,11 +118,31 @@ export function pointMaterial(graph, atlas) {
     alpha.lessThanEqual(0).discard();
     return vec4(color, alpha);
   })());
+  if (graph.renderer.logarithmicDepthBuffer) result.depthNode = logDepth(varying(view.z));
   result.uniforms = { textureAtlas: { value: atlas } };
   return result;
 }
 
-export function linkMaterial(graph) {
+function endpointCoverage(atlas, delta, radius, key) {
+  return Fn(() => {
+    const local = delta.div(radius.max(0.0001));
+    const inside = radius.greaterThan(0).and(local.x.abs().max(local.y.abs()).lessThanEqual(1));
+    const alpha = circleCoverage(local.length()).toVar();
+    if (atlas.map.length) {
+      // Explicit gradients allow sampling only inside an image, at the
+      // same mip level as the sprite even on a narrow or diagonal link.
+      If(inside.and(key.greaterThanEqual(0)), () => {
+        const step = radius.mul(atlas.dimensions * 2).reciprocal();
+        const image = texture(atlas, atlasUV(atlas, key.round(), local))
+          .grad(vec2(step, 0), vec2(0, step.negate()));
+        alpha.assign(image.a);
+      });
+    }
+    return inside.select(alpha, 0);
+  })();
+}
+
+export function linkMaterial(graph, points) {
   const { u } = graph;
   const a = center(graph, attribute('source', 'vec3'));
   const b = center(graph, attribute('linkTarget', 'vec3'));
@@ -117,17 +156,47 @@ export function linkMaterial(graph) {
   const distance = a.view.z.add(b.view.z).mul(-0.5);
   const radius = u.linewidth.mul(screenDPR).mul(scale(u, distance)).mul(0.5).max(0.5);
   const corner = positionGeometry.xy;
-  const clip = mix(a.clip, b.clip, corner.x.mul(0.5).add(0.5));
+  const edgeT = corner.x.mul(0.5).add(0.5);
+  const clip = mix(a.clip, b.clip, edgeT);
   const offset = dir.mul(corner.x).add(normal.mul(corner.y)).mul(radius.add(1));
   const vertex = billboard(clip, offset, a.visible.and(b.visible));
 
+  const atlas = points.material.uniforms.textureAtlas.value;
+  const endpoints = attribute('endpoints', 'vec4');
+  const enabled = uniform(1).onObjectUpdate(({ camera }) =>
+    Number(points.visible && points.material.visible && points.layers.test(camera.layers)));
+  const { reversedDepthBuffer: reverse, logarithmicDepthBuffer: logarithmic } = graph.renderer;
+  const depth = (zw) => {
+    const ndc = zw.x.div(zw.y);
+    return graph.renderer.backend.isWebGLBackend && !reverse ? ndc.mul(0.5).add(0.5) : ndc;
+  };
+  // Pack interpolants so images, fog and logarithmic depth fit within
+  // WebGPU's inter-stage variable limit even on the WebGL 2 fallback.
+  const centers = varying(vec4(start, end));
+  const segment = varying(vec4(dir, length, radius));
+  const local = vec2(viewportCoordinate.x, viewportSize.y.sub(viewportCoordinate.y));
+  const p = local.sub(centers.xy);
+  function endpoint(node, delta, size, key) {
+    const z = depth(node.clip.zw);
+    const visible = z.greaterThanEqual(0).and(z.lessThanEqual(1)).and(node.clip.w.greaterThan(0));
+    const r = diameter(u, node.view, size).mul(0.5).mul(enabled);
+    const style = varying(vec3(visible.select(r, 0), key, logarithmic ? node.view.z : z));
+    const coverage = endpointCoverage(atlas, delta, style.x, style.y);
+    // Keep about two 24-bit depth steps of rounding tolerance local to the
+    // attached link. Never move the point relative to unrelated geometry.
+    const pointDepth = logarithmic ? logDepth(style.z) : style.z;
+    const behind = pointDepth.add(reverse ? -1.2e-7 : 1.2e-7).clamp();
+    return { alpha: coverage.mul(u.opacity), depth: behind };
+  }
+  const source = endpoint(a, p, endpoints.x, endpoints.z);
+  const target = endpoint(b, local.sub(centers.zw), endpoints.y, endpoints.w);
+
   const result = material(vertex, Fn(() => {
-    const local = vec2(viewportCoordinate.x, viewportSize.y.sub(viewportCoordinate.y));
-    const p = local.sub(varying(start));
-    const along = p.dot(varying(dir));
-    const across = p.dot(varying(normal)).abs();
-    const len = varying(length);
-    const width = varying(radius);
+    source.alpha.max(target.alpha).greaterThanEqual(1).discard();
+    const along = p.dot(segment.xy);
+    const across = p.dot(vec2(segment.y.negate(), segment.x)).abs();
+    const len = segment.z;
+    const width = segment.w;
     const outside = along.sub(len.mul(0.5)).abs().sub(len.mul(0.5));
     const round = vec2(outside.max(0), across).length().sub(width);
     const extra = u.linecap.greaterThan(1.5).select(width, 0);
@@ -140,6 +209,18 @@ export function linkMaterial(graph) {
     const gradient = mix(attribute('sourceColor', 'vec3'), attribute('targetColor', 'vec3'), t);
     return vec4(tint(u.linkColor, u.linksInheritColor, gradient), alpha);
   })());
+  // Keep partially covered pixels behind their own points. The point pass
+  // blends them once. Uncovered pixels retain the interpolated link depth.
+  // On the GL fallback, reconstructing the [0,1] depth from interpolated
+  // clip coordinates can move a coplanar link in front by one depth unit.
+  let linkDepth = graph.renderer.backend.isWebGLBackend
+    ? TSL.expression('gl_FragCoord.z', 'float') : depth(varying(clip.zw));
+  if (logarithmic) linkDepth = logDepth(varying(mix(a.view.z, b.view.z, edgeT)));
+  for (const node of [source, target]) {
+    const behind = reverse ? linkDepth.min(node.depth) : linkDepth.max(node.depth);
+    linkDepth = node.alpha.greaterThan(0).select(behind, linkDepth);
+  }
+  result.depthNode = linkDepth;
   result.side = DoubleSide;
   result.forceSinglePass = true;
   return result;

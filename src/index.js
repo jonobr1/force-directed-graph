@@ -544,7 +544,7 @@ class ForceDirectedGraph extends Group {
       const points = webgpu
         ? webgpu.createPoints(parsed) : new Points(parsed, uniforms);
       const links = webgpu
-        ? webgpu.createLinks(geometry) : new Links(geometry, uniforms);
+        ? webgpu.createLinks(geometry, points) : new Links(geometry, uniforms, points);
       scope.add(points, links);
       points.renderOrder = links.renderOrder + 1;
       hit?.inherit(points);

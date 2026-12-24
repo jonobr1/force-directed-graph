@@ -1,3 +1,5 @@
+import { pointCoverage, atlasUV } from './point-coverage.js';
+
 /**
  * Renders points of all nodes as a
  * single draw call.
@@ -20,7 +22,6 @@ const points = {
     varying vec3 vColor;
     varying float vImageKey;
     varying float vDistance;
-    varying float vViewZ;
     varying vec3 vTargetPosition;
     varying float vHasTarget;
 
@@ -49,7 +50,6 @@ const points = {
       gl_PointSize *= inRange;
 
       vDistance = 1.0 / - mvPosition.z;
-      vViewZ = mvPosition.z;
       vColor = color;
       vImageKey = imageKey;
 
@@ -72,53 +72,13 @@ const points = {
     varying vec3 vColor;
     varying float vImageKey;
     varying float vDistance;
-    varying float vViewZ;
+
+    ${pointCoverage}
+    ${atlasUV}
 
     void main() {
-
-      // Calculate distance from center for circular shape and depth
-      vec2 cxy = 2.0 * gl_PointCoord - 1.0;
-      float r = length(cxy);
-
-      // Antialiased circle using fwidth for automatic edge smoothing
-      float delta = fwidth(r);
-      float t = 1.0 - smoothstep(1.0 - delta, 1.0, r);
-
-      // Calculate custom depth to fix z-fighting with transparent points
-      // For fragments inside the circle, offset depth proportionally
-      #if defined(GL_EXT_frag_depth)
-        if (r <= 1.0) {
-          // Keep the center of the node slightly closer so coincident links
-          // do not leak through overlapping nodes.
-          float depthOffset = (1.0 - r) * 0.0001;
-          gl_FragDepthEXT = gl_FragCoord.z - depthOffset;
-        } else {
-          gl_FragDepthEXT = gl_FragCoord.z;
-        }
-      #elif __VERSION__ >= 300
-        if (r <= 1.0) {
-          // Keep the center of the node slightly closer so coincident links
-          // do not leak through overlapping nodes.
-          float depthOffset = (1.0 - r) * 0.0001;
-          gl_FragDepth = gl_FragCoord.z - depthOffset;
-        } else {
-          gl_FragDepth = gl_FragCoord.z;
-        }
-      #endif
-
-      // Calculate texture atlas coordinates for image sprites
-      float col = mod( vImageKey, imageDimensions );
-      float row = floor( vImageKey / imageDimensions );
-
-      vec2 uv = vec2( 0.0 );
-      uv.x = mix( 0.0, 1.0 / imageDimensions, gl_PointCoord.x );
-      uv.y = mix( 0.0, 1.0 / imageDimensions, gl_PointCoord.y );
-
-      uv = vec2( gl_PointCoord ) / imageDimensions;
-      uv.x += col / imageDimensions;
-      uv.y += row / imageDimensions;
-
-      vec4 texel = texture2D( textureAtlas, uv );
+      float t = circleCoverage( 2.0 * gl_PointCoord - 1.0 );
+      vec4 texel = texture2D( textureAtlas, atlasUV( vImageKey, gl_PointCoord ) );
       float useImage = step( 0.0, vImageKey );
 
       t = mix( t, texel.a, useImage );

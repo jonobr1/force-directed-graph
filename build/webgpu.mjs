@@ -84,6 +84,7 @@ import {
 } from "three/webgpu";
 var {
   Fn: Fn2,
+  If: If2,
   attribute,
   cameraProjectionMatrix,
   ivec2: ivec22,
@@ -120,8 +121,23 @@ function center({ positions, size, u }, source) {
 function scale(u, distance) {
   return mix2(1, u.frustumSize.div(distance.max(1e-3)), u.sizeAttenuation);
 }
-function diameter(u, view) {
-  return u.nodeRadius.mul(u.nodeScale).mul(attribute("pointSize", "float")).mul(scale(u, view.z.negate()));
+function diameter(u, view, size = attribute("pointSize", "float")) {
+  return u.nodeRadius.mul(u.nodeScale).mul(size).mul(scale(u, view.z.negate()));
+}
+function circleCoverage(r) {
+  return smoothstep(r.fwidth().oneMinus(), 1, r).oneMinus();
+}
+function logDepth(viewZ) {
+  return Fn2(({ camera }) => {
+    const convert = camera.isPerspectiveCamera ? TSL2.viewZToLogarithmicDepth : TSL2.viewZToOrthographicDepth;
+    return convert(viewZ, TSL2.cameraNear, TSL2.cameraFar);
+  })();
+}
+function atlasUV(atlas, key, local) {
+  const dims = atlas.dimensions;
+  const cell = vec2(key.mod(dims), key.div(dims).floor());
+  const coord = local.mul(vec2(0.5, -0.5)).add(0.5);
+  return cell.add(coord).div(dims);
 }
 function billboard(clip, pixels, visible) {
   const offset = pixels.mul(2).div(viewportSize).mul(clip.w);
@@ -170,19 +186,17 @@ function pointMaterial(graph, atlas) {
       r.greaterThan(1).discard();
       return varying(vec42(position, source.z));
     })());
+    if (graph.renderer.logarithmicDepthBuffer) hit.depthNode = logDepth(varying(view.z));
     hit.transparent = hit.fog = false;
     return hit;
   }
   const vertex = billboard(clip, corner.mul(diameter(u, view)).mul(0.5), visible);
   const result = material(vertex, Fn2(() => {
-    let alpha = smoothstep(r.fwidth().oneMinus(), 1, r).oneMinus();
+    let alpha = circleCoverage(r);
     let color = tint(u.pointColor, u.pointsInheritColor);
     if (atlas.map.length) {
       const key = attribute("imageKey", "float");
-      const dims = atlas.dimensions;
-      const cell = vec2(key.mod(dims), key.div(dims).floor());
-      const coord = varying(corner).mul(vec2(0.5, -0.5)).add(0.5);
-      const image = texture(atlas, cell.add(coord).div(dims));
+      const image = texture(atlas, atlasUV(atlas, key.round(), varying(corner)));
       const useImage = key.greaterThanEqual(0);
       color = color.mul(useImage.select(image.rgb, vec32(1)));
       alpha = useImage.select(image.a, alpha);
@@ -191,10 +205,26 @@ function pointMaterial(graph, atlas) {
     alpha.lessThanEqual(0).discard();
     return vec42(color, alpha);
   })());
+  if (graph.renderer.logarithmicDepthBuffer) result.depthNode = logDepth(varying(view.z));
   result.uniforms = { textureAtlas: { value: atlas } };
   return result;
 }
-function linkMaterial(graph) {
+function endpointCoverage(atlas, delta, radius, key) {
+  return Fn2(() => {
+    const local = delta.div(radius.max(1e-4));
+    const inside = radius.greaterThan(0).and(local.x.abs().max(local.y.abs()).lessThanEqual(1));
+    const alpha = circleCoverage(local.length()).toVar();
+    if (atlas.map.length) {
+      If2(inside.and(key.greaterThanEqual(0)), () => {
+        const step = radius.mul(atlas.dimensions * 2).reciprocal();
+        const image = texture(atlas, atlasUV(atlas, key.round(), local)).grad(vec2(step, 0), vec2(0, step.negate()));
+        alpha.assign(image.a);
+      });
+    }
+    return inside.select(alpha, 0);
+  })();
+}
+function linkMaterial(graph, points) {
   const { u } = graph;
   const a = center(graph, attribute("source", "vec3"));
   const b = center(graph, attribute("linkTarget", "vec3"));
@@ -208,16 +238,40 @@ function linkMaterial(graph) {
   const distance = a.view.z.add(b.view.z).mul(-0.5);
   const radius = u.linewidth.mul(screenDPR).mul(scale(u, distance)).mul(0.5).max(0.5);
   const corner = positionGeometry.xy;
-  const clip = mix2(a.clip, b.clip, corner.x.mul(0.5).add(0.5));
+  const edgeT = corner.x.mul(0.5).add(0.5);
+  const clip = mix2(a.clip, b.clip, edgeT);
   const offset = dir.mul(corner.x).add(normal.mul(corner.y)).mul(radius.add(1));
   const vertex = billboard(clip, offset, a.visible.and(b.visible));
+  const atlas = points.material.uniforms.textureAtlas.value;
+  const endpoints = attribute("endpoints", "vec4");
+  const enabled = uniform(1).onObjectUpdate(({ camera }) => Number(points.visible && points.material.visible && points.layers.test(camera.layers)));
+  const { reversedDepthBuffer: reverse, logarithmicDepthBuffer: logarithmic } = graph.renderer;
+  const depth = (zw) => {
+    const ndc = zw.x.div(zw.y);
+    return graph.renderer.backend.isWebGLBackend && !reverse ? ndc.mul(0.5).add(0.5) : ndc;
+  };
+  const centers = varying(vec42(start, end));
+  const segment = varying(vec42(dir, length, radius));
+  const local = vec2(viewportCoordinate.x, viewportSize.y.sub(viewportCoordinate.y));
+  const p = local.sub(centers.xy);
+  function endpoint(node, delta2, size, key) {
+    const z = depth(node.clip.zw);
+    const visible = z.greaterThanEqual(0).and(z.lessThanEqual(1)).and(node.clip.w.greaterThan(0));
+    const r = diameter(u, node.view, size).mul(0.5).mul(enabled);
+    const style = varying(vec32(visible.select(r, 0), key, logarithmic ? node.view.z : z));
+    const coverage = endpointCoverage(atlas, delta2, style.x, style.y);
+    const pointDepth = logarithmic ? logDepth(style.z) : style.z;
+    const behind = pointDepth.add(reverse ? -12e-8 : 12e-8).clamp();
+    return { alpha: coverage.mul(u.opacity), depth: behind };
+  }
+  const source = endpoint(a, p, endpoints.x, endpoints.z);
+  const target = endpoint(b, local.sub(centers.zw), endpoints.y, endpoints.w);
   const result = material(vertex, Fn2(() => {
-    const local = vec2(viewportCoordinate.x, viewportSize.y.sub(viewportCoordinate.y));
-    const p = local.sub(varying(start));
-    const along = p.dot(varying(dir));
-    const across = p.dot(varying(normal)).abs();
-    const len = varying(length);
-    const width = varying(radius);
+    source.alpha.max(target.alpha).greaterThanEqual(1).discard();
+    const along = p.dot(segment.xy);
+    const across = p.dot(vec2(segment.y.negate(), segment.x)).abs();
+    const len = segment.z;
+    const width = segment.w;
     const outside = along.sub(len.mul(0.5)).abs().sub(len.mul(0.5));
     const round = vec2(outside.max(0), across).length().sub(width);
     const extra = u.linecap.greaterThan(1.5).select(width, 0);
@@ -230,6 +284,13 @@ function linkMaterial(graph) {
     const gradient = mix2(attribute("sourceColor", "vec3"), attribute("targetColor", "vec3"), t);
     return vec42(tint(u.linkColor, u.linksInheritColor, gradient), alpha);
   })());
+  let linkDepth = graph.renderer.backend.isWebGLBackend ? TSL2.expression("gl_FragCoord.z", "float") : depth(varying(clip.zw));
+  if (logarithmic) linkDepth = logDepth(varying(mix2(a.view.z, b.view.z, edgeT)));
+  for (const node of [source, target]) {
+    const behind = reverse ? linkDepth.min(node.depth) : linkDepth.max(node.depth);
+    linkDepth = node.alpha.greaterThan(0).select(behind, linkDepth);
+  }
+  result.depthNode = linkDepth;
   result.side = DoubleSide;
   result.forceSinglePass = true;
   return result;
@@ -346,10 +407,10 @@ var WebGPUGraph = class {
   createPoints({ geometry, atlas }) {
     return mesh(pointGeometry(geometry), pointMaterial(this, atlas));
   }
-  createLinks(geometry) {
+  createLinks(geometry, points) {
     geometry.setAttribute("linkTarget", geometry.getAttribute("target"));
     geometry.deleteAttribute("target");
-    return mesh(geometry, linkMaterial(this));
+    return mesh(geometry, linkMaterial(this, points));
   }
   createLabelMaterial(result) {
     return labelMaterial(this, result);

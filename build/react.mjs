@@ -19,7 +19,7 @@ import {
   Object3D,
   RepeatWrapping,
   RGBAFormat,
-  Vector2,
+  Vector2 as Vector22,
   Vector3 as Vector32
 } from "three";
 import { GPUComputationRenderer } from "three/examples/jsm/misc/GPUComputationRenderer.js";
@@ -425,6 +425,20 @@ import {
   UniformsLib
 } from "three";
 
+// src/shaders/point-coverage.js
+var pointCoverage = `
+  float circleCoverage( vec2 local ) {
+    float r = length( local );
+    return 1.0 - smoothstep( 1.0 - fwidth( r ), 1.0, r );
+  }
+`;
+var atlasUV = `
+  vec2 atlasUV( float key, vec2 coord ) {
+    vec2 cell = vec2( mod( key, imageDimensions ), floor( key / imageDimensions ) );
+    return ( cell + coord ) / imageDimensions;
+  }
+`;
+
 // src/shaders/points.js
 var points = {
   vertexShader: `
@@ -444,7 +458,6 @@ var points = {
     varying vec3 vColor;
     varying float vImageKey;
     varying float vDistance;
-    varying float vViewZ;
     varying vec3 vTargetPosition;
     varying float vHasTarget;
 
@@ -473,7 +486,6 @@ var points = {
       gl_PointSize *= inRange;
 
       vDistance = 1.0 / - mvPosition.z;
-      vViewZ = mvPosition.z;
       vColor = color;
       vImageKey = imageKey;
 
@@ -496,53 +508,13 @@ var points = {
     varying vec3 vColor;
     varying float vImageKey;
     varying float vDistance;
-    varying float vViewZ;
+
+    ${pointCoverage}
+    ${atlasUV}
 
     void main() {
-
-      // Calculate distance from center for circular shape and depth
-      vec2 cxy = 2.0 * gl_PointCoord - 1.0;
-      float r = length(cxy);
-
-      // Antialiased circle using fwidth for automatic edge smoothing
-      float delta = fwidth(r);
-      float t = 1.0 - smoothstep(1.0 - delta, 1.0, r);
-
-      // Calculate custom depth to fix z-fighting with transparent points
-      // For fragments inside the circle, offset depth proportionally
-      #if defined(GL_EXT_frag_depth)
-        if (r <= 1.0) {
-          // Keep the center of the node slightly closer so coincident links
-          // do not leak through overlapping nodes.
-          float depthOffset = (1.0 - r) * 0.0001;
-          gl_FragDepthEXT = gl_FragCoord.z - depthOffset;
-        } else {
-          gl_FragDepthEXT = gl_FragCoord.z;
-        }
-      #elif __VERSION__ >= 300
-        if (r <= 1.0) {
-          // Keep the center of the node slightly closer so coincident links
-          // do not leak through overlapping nodes.
-          float depthOffset = (1.0 - r) * 0.0001;
-          gl_FragDepth = gl_FragCoord.z - depthOffset;
-        } else {
-          gl_FragDepth = gl_FragCoord.z;
-        }
-      #endif
-
-      // Calculate texture atlas coordinates for image sprites
-      float col = mod( vImageKey, imageDimensions );
-      float row = floor( vImageKey / imageDimensions );
-
-      vec2 uv = vec2( 0.0 );
-      uv.x = mix( 0.0, 1.0 / imageDimensions, gl_PointCoord.x );
-      uv.y = mix( 0.0, 1.0 / imageDimensions, gl_PointCoord.y );
-
-      uv = vec2( gl_PointCoord ) / imageDimensions;
-      uv.x += col / imageDimensions;
-      uv.y += row / imageDimensions;
-
-      vec4 texel = texture2D( textureAtlas, uv );
+      float t = circleCoverage( 2.0 * gl_PointCoord - 1.0 );
+      vec4 texel = texture2D( textureAtlas, atlasUV( vImageKey, gl_PointCoord ) );
       float useImage = step( 0.0, vImageKey );
 
       t = mix( t, texel.a, useImage );
@@ -740,7 +712,9 @@ import {
   InstancedBufferGeometry,
   Mesh,
   ShaderMaterial as ShaderMaterial2,
-  UniformsLib as UniformsLib2
+  UniformsLib as UniformsLib2,
+  Vector2,
+  Vector4
 } from "three";
 
 // src/shaders/links.js
@@ -756,13 +730,18 @@ var links = {
     uniform float uBeginning;
     uniform float uEnding;
     uniform float uNodeAmount;
-    uniform vec2 resolution;
+    uniform vec4 viewport;
+    uniform vec2 pointSizeRange;
+    uniform float nodeScale;
+    uniform float nodeRadius;
+    uniform bool clipEndpoints;
     uniform sampler2D texturePositions;
 
     attribute vec3 source;
     attribute vec3 target;
     attribute vec3 sourceColor;
     attribute vec3 targetColor;
+    attribute vec4 endpoints;
 
     varying vec2 vSource;
     varying vec2 vTarget;
@@ -770,6 +749,16 @@ var links = {
     varying vec3 vTargetColor;
     varying float vHalfWidth;
     varying float inRange;
+    varying vec2 vRadii;
+    varying vec2 vDepths;
+    varying vec2 vImageKeys;
+
+    float pointRadius( vec4 clip, float viewZ, float size ) {
+      // WebGL clips a point primitive by its center, then clamps its diameter.
+      if ( !clipEndpoints || any( greaterThan( abs( clip.xyz ), vec3( clip.w ) ) ) ) return 0.0;
+      float diameter = nodeRadius * size * nodeScale * mix( 1.0, frustumSize / -viewZ, sizeAttenuation );
+      return 0.5 * clamp( diameter, pointSizeRange.x, pointSizeRange.y );
+    }
 
     void main() {
 
@@ -790,7 +779,7 @@ var links = {
       vec4 sourceClip = projectionMatrix * sourceModelView;
       vec4 targetClip = projectionMatrix * targetModelView;
 
-      vec2 safeResolution = max( resolution, vec2( 1.0 ) );
+      vec2 safeResolution = max( viewport.zw, vec2( 1.0 ) );
       vec2 sourceNdc = sourceClip.xy / sourceClip.w;
       vec2 targetNdc = targetClip.xy / targetClip.w;
       vec2 sourceScreen = ( sourceNdc * 0.5 + 0.5 ) * safeResolution;
@@ -820,8 +809,15 @@ var links = {
       gl_Position = vec4( ndc * clipW, clipZ, clipW );
 
       vec4 mvPosition = mix( sourceModelView, targetModelView, edgeT );
-      vSource = sourceScreen;
-      vTarget = targetScreen;
+      vSource = sourceScreen + viewport.xy;
+      vTarget = targetScreen + viewport.xy;
+      vRadii = vec2( pointRadius( sourceClip, sourceModelView.z, endpoints.x ),
+                     pointRadius( targetClip, targetModelView.z, endpoints.y ) );
+      vImageKeys = endpoints.zw;
+      vDepths = vec2( sourceClip.z / sourceClip.w, targetClip.z / targetClip.w );
+      #ifndef USE_REVERSED_DEPTH_BUFFER
+        vDepths = vDepths * 0.5 + 0.5;
+      #endif
       vSourceColor = sourceColor;
       vTargetColor = targetColor;
       vHalfWidth = halfWidth;
@@ -845,6 +841,31 @@ var links = {
     varying vec3 vTargetColor;
     varying float vHalfWidth;
     varying float inRange;
+    varying vec2 vRadii;
+    varying vec2 vDepths;
+    varying vec2 vImageKeys;
+
+    ${pointCoverage}
+    #ifdef HAS_POINT_IMAGES
+      uniform sampler2D pointAtlas;
+      uniform float imageDimensions;
+      ${atlasUV}
+    #endif
+
+    float coverage( vec2 delta, float radius, float key ) {
+      vec2 local = delta / max( radius, 0.0001 );
+      float alpha = circleCoverage( local );
+      if ( radius <= 0.0 || any( greaterThan( abs( local ), vec2( 1.0 ) ) ) ) return 0.0;
+      #ifdef HAS_POINT_IMAGES
+        if ( key >= 0.0 ) {
+          vec2 coord = local * vec2( 0.5, -0.5 ) + 0.5;
+          float stepUV = 0.5 / ( radius * imageDimensions );
+          alpha = textureGrad( pointAtlas, atlasUV( round( key ), coord ),
+                               vec2( stepUV, 0.0 ), vec2( 0.0, -stepUV ) ).a;
+        }
+      #endif
+      return alpha * opacity;
+    }
 
     float getSegmentT( vec2 point, vec2 start, vec2 end ) {
 
@@ -922,7 +943,9 @@ var links = {
 
     void main() {
 
-      if ( inRange < 0.5 ) {
+      float sourceAlpha = coverage( gl_FragCoord.xy - vSource, vRadii.x, vImageKeys.x );
+      float targetAlpha = coverage( gl_FragCoord.xy - vTarget, vRadii.y, vImageKeys.y );
+      if ( inRange < 0.5 || opacity <= 0.0 || max( sourceAlpha, targetAlpha ) >= 1.0 ) {
         discard;
       }
 
@@ -939,6 +962,20 @@ var links = {
         discard;
       }
 
+      // Points draw next. Keep a translucent endpoint in front of its own
+      // link so normal blending applies coverage once, including at soft edges.
+      // Allow for roundoff between interpolated endpoint depth and the
+      // rasterizer's point depth (about two 24-bit depth steps).
+      const float epsilon = 1.2e-7;
+      float depth = gl_FragCoord.z;
+      #ifdef USE_REVERSED_DEPTH_BUFFER
+        if ( sourceAlpha > 0.0 ) depth = min( depth, vDepths.x - epsilon );
+        if ( targetAlpha > 0.0 ) depth = min( depth, vDepths.y - epsilon );
+      #else
+        if ( sourceAlpha > 0.0 ) depth = max( depth, vDepths.x + epsilon );
+        if ( targetAlpha > 0.0 ) depth = max( depth, vDepths.y + epsilon );
+      #endif
+      gl_FragDepth = clamp( depth, 0.0, 1.0 );
       vec3 gradient = mix( vSourceColor, vTargetColor, segmentT );
       gl_FragColor = vec4(
         mix( vec3( 1.0 ), gradient, inheritColors ) * uColor,
@@ -956,7 +993,8 @@ var links_default = links;
 var vertices = new Float32Array([-1, -1, 0, 1, -1, 0, -1, 1, 0, 1, 1, 0]);
 var indices = [0, 1, 2, 2, 1, 3];
 var Links = class extends Mesh {
-  constructor(geometry, uniforms) {
+  constructor(geometry, uniforms, points2) {
+    const atlas = points2?.material.uniforms.textureAtlas.value;
     const material = new ShaderMaterial2({
       uniforms: {
         ...UniformsLib2["fog"],
@@ -967,8 +1005,15 @@ var Links = class extends Mesh {
           linecap: uniforms.linecap,
           linewidth: uniforms.linewidth,
           opacity: uniforms.opacity,
-          pixelRatio: uniforms.pixelRatio,
-          resolution: uniforms.resolution,
+          pixelRatio: { value: 1 },
+          viewport: { value: new Vector4() },
+          pointSizeRange: { value: new Vector2() },
+          nodeScale: uniforms.nodeScale,
+          nodeRadius: uniforms.nodeRadius,
+          clipEndpoints: { value: false },
+          // The points own the atlas and dispose it with the graph.
+          pointAtlas: { value: atlas },
+          imageDimensions: { value: atlas?.dimensions ?? 1 },
           sizeAttenuation: uniforms.sizeAttenuation,
           texturePositions: { value: null },
           uColor: uniforms.linkColor,
@@ -977,6 +1022,7 @@ var Links = class extends Mesh {
           uNodeAmount: uniforms.uNodeAmount
         }
       },
+      defines: atlas?.map.length ? { HAS_POINT_IMAGES: 1 } : {},
       vertexShader: links_default.vertexShader,
       fragmentShader: links_default.fragmentShader,
       transparent: true,
@@ -985,6 +1031,16 @@ var Links = class extends Mesh {
     });
     super(geometry, material);
     this.frustumCulled = false;
+    this.onBeforeRender = (renderer, scene, camera) => {
+      const u = material.uniforms;
+      renderer.getCurrentViewport(u.viewport.value);
+      u.pixelRatio.value = renderer.getPixelRatio();
+      u.clipEndpoints.value = !!points2?.visible && points2.material.visible && points2.layers.test(camera.layers);
+      if (!u.pointSizeRange.value.y) {
+        const gl = renderer.getContext();
+        u.pointSizeRange.value.fromArray(gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE));
+      }
+    };
   }
   static parse(points2, data) {
     const geometry = new InstancedBufferGeometry();
@@ -992,14 +1048,21 @@ var Links = class extends Mesh {
     const targets = [];
     const sourceColors = [];
     const targetColors = [];
+    const endpoints = new Float32Array(data.links.length * 4);
     const v = points2.geometry.attributes.position.array;
     const c = points2.geometry.attributes.color.array;
+    const sizes = points2.geometry.attributes.pointSize.array;
+    const images = points2.geometry.attributes.imageKey.array;
     geometry.setAttribute("position", new BufferAttribute(vertices, 3));
     geometry.setIndex(indices);
     return each(data.links, (_, i) => {
       const link2 = data.links[i];
       const sourceIndex = 3 * link2.sourceIndex;
       const targetIndex = 3 * link2.targetIndex;
+      endpoints[4 * i] = sizes[link2.sourceIndex];
+      endpoints[4 * i + 1] = sizes[link2.targetIndex];
+      endpoints[4 * i + 2] = images[link2.sourceIndex];
+      endpoints[4 * i + 3] = images[link2.targetIndex];
       sources.push(v[sourceIndex + 0], v[sourceIndex + 1], v[sourceIndex + 2]);
       targets.push(v[targetIndex + 0], v[targetIndex + 1], v[targetIndex + 2]);
       sourceColors.push(
@@ -1013,6 +1076,7 @@ var Links = class extends Mesh {
         c[targetIndex + 2]
       );
     }).then(() => {
+      geometry.setAttribute("endpoints", new InstancedBufferAttribute(endpoints, 4));
       geometry.setAttribute(
         "source",
         new InstancedBufferAttribute(new Float32Array(sources), 3)
@@ -1050,7 +1114,7 @@ import {
   ShaderMaterial as ShaderMaterial3,
   UniformsLib as UniformsLib3,
   Vector3,
-  Vector4
+  Vector4 as Vector42
 } from "three";
 
 // src/shaders/labels.js
@@ -1186,7 +1250,7 @@ var LOCAL_NODE = new Vector3();
 var WORLD_CENTER = new Vector3();
 var WORLD_CORNER = new Vector3();
 var PROJECTED_CORNER = new Vector3();
-var MV_CENTER = new Vector4();
+var MV_CENTER = new Vector42();
 var BASE_ATLAS_FONT_SIZE = 120;
 var BASE_ATLAS_PADDING = 4;
 var ATLAS_RASTER_SCALE = 2;
@@ -2648,8 +2712,8 @@ var TextureWorkerManager = class {
 // src/index.js
 var color3 = new Color4();
 var position = new Vector32();
-var size = new Vector2();
-var drawingBufferSize = new Vector2();
+var size = new Vector22();
+var drawingBufferSize = new Vector22();
 var LineCaps = ["round", "butt", "square"];
 var LineCapsMap = {
   round: 0,
@@ -2795,7 +2859,7 @@ var ForceDirectedGraph = class extends Group {
       linewidth: { value: 1 },
       opacity: { value: 1 },
       pixelRatio: { value: 1 },
-      resolution: { value: new Vector2(1, 1) },
+      resolution: { value: new Vector22(1, 1) },
       uBeginning: { value: 0 },
       uEnding: { value: 1 },
       uNodeAmount: { value: 0 },
@@ -2804,7 +2868,7 @@ var ForceDirectedGraph = class extends Group {
       labelBaseline: { value: 1 },
       labelFontSize: { value: 24 },
       labelNear: { value: 0 },
-      labelOffset: { value: new Vector2(0, 0) }
+      labelOffset: { value: new Vector22(0, 0) }
     };
     this.userData.labelFontFamily = DEFAULT_LABEL_FONT_FAMILY;
     this.userData.hit = renderer?.isWebGPURenderer ? null : new Hit(this);
@@ -3087,7 +3151,7 @@ var ForceDirectedGraph = class extends Group {
         return;
       }
       const points2 = webgpu ? webgpu.createPoints(parsed) : new Points(parsed, uniforms);
-      const links2 = webgpu ? webgpu.createLinks(geometry) : new Links(geometry, uniforms);
+      const links2 = webgpu ? webgpu.createLinks(geometry, points2) : new Links(geometry, uniforms, points2);
       scope.add(points2, links2);
       points2.renderOrder = links2.renderOrder + 1;
       hit2?.inherit(points2);

@@ -339,6 +339,7 @@ declare module '@jonobr1/force-directed-graph/links' {
     constructor(
       geometry: InstancedBufferGeometry,
       uniforms: ForceDirectedGraphTypes.ForceDirectedGraphUniforms,
+      points?: Points,
     );
     frustumCulled: boolean;
   }
