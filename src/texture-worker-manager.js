@@ -8,6 +8,8 @@ import { createInlineWorker } from './inline-worker-factory.js';
 class TextureWorkerManager {
   constructor() {
     this.worker = null;
+    this.initialization = null;
+    this.resolveInit = null;
     this.isWorkerReady = false;
     this.isWasmReady = false;
     this.requestId = 0;
@@ -46,47 +48,31 @@ class TextureWorkerManager {
    * Initialize the worker
    * @returns {Promise<boolean>} True if worker initialized successfully
    */
-  async init() {
-    if (!this.workerSupported) {
-      return false;
-    }
+  init() {
+    if (!this.workerSupported) return Promise.resolve(false);
+    if (this.initialization) return this.initialization;
 
+    let worker;
     try {
-      // Resolve WASM URL relative to this module
-      const wasmUrl = this.resolveWasmUrl();
-      
-      // Create inline worker with proper WASM URL
-      this.worker = createInlineWorker(wasmUrl);
-      
-      // Set up message handler
-      this.worker.onmessage = (event) => {
-        this.handleWorkerMessage(event.data);
-      };
-      
-      this.worker.onerror = (error) => {
-        console.warn('Texture worker error:', error);
-        this.isWorkerReady = false;
-      };
-      
-      // Wait for worker to be ready
-      await new Promise((resolve) => {
-        const checkReady = () => {
-          if (this.isWorkerReady) {
-            resolve();
-          } else {
-            setTimeout(checkReady, 50);
-          }
-        };
-        
-        this.worker.postMessage({ type: 'init' });
-        checkReady();
-      });
-      
-      return true;
+      worker = createInlineWorker(this.resolveWasmUrl());
     } catch (error) {
       console.warn('Failed to initialize texture worker:', error);
-      return false;
+      return Promise.resolve(false);
     }
+
+    // The inline worker starts loading WASM on creation. Share this startup
+    // across overlapping set() calls, including the JavaScript fallback.
+    this.worker = worker;
+    this.initialization = new Promise((resolve) => { this.resolveInit = resolve; });
+    worker.onmessage = ({ data }) => {
+      if (this.worker === worker) this.handleWorkerMessage(data);
+    };
+    worker.onerror = worker.onmessageerror = (error) => {
+      if (this.worker !== worker) return;
+      console.warn('Texture worker error:', error);
+      this.dispose();
+    };
+    return this.initialization;
   }
 
   /**
@@ -100,6 +86,8 @@ class TextureWorkerManager {
       case 'wasm-ready':
         this.isWasmReady = success;
         this.isWorkerReady = true;
+        this.resolveInit?.(true);
+        this.resolveInit = null;
         break;
         
       case 'texture-processed':
@@ -117,6 +105,7 @@ class TextureWorkerManager {
         
       case 'error':
         console.error('Worker error:', error);
+        this.dispose();
         break;
     }
   }
@@ -195,6 +184,9 @@ class TextureWorkerManager {
    * Cleanup worker resources
    */
   dispose() {
+    this.resolveInit?.(false);
+    this.resolveInit = null;
+    this.initialization = null;
     if (this.worker) {
       // Reject all pending requests
       this.pendingRequests.forEach((request) => {
@@ -202,9 +194,10 @@ class TextureWorkerManager {
       });
       this.pendingRequests.clear();
       
-      // Terminate worker (this will also clean up the blob URL)
-      this.worker.terminate();
+      const worker = this.worker;
       this.worker = null;
+      worker.onmessage = worker.onerror = worker.onmessageerror = null;
+      worker.terminate();
       this.isWorkerReady = false;
       this.isWasmReady = false;
     }

@@ -20,3 +20,15 @@ export const missingData = <ReactGraph />;
 export const invalidOption = <ReactGraph data={data} options={{ linewidth: 'wide' }} />;
 // @ts-expect-error A Fiber graph does not own Canvas camera settings.
 export const invalidCamera = <FiberGraph data={data} cameraPosition={[0, 0, 100]} />;
+
+// The package's pinned @types/three predates the three/webgpu entry point.
+declare const gpu: {
+  isWebGPURenderer: true;
+  hasInitialized(): boolean;
+  domElement: HTMLCanvasElement;
+  init(): Promise<void>;
+};
+const graph = new Graph(gpu, data);
+export const webgpu = <ReactGraph data={data} createRenderer={() => gpu} />;
+export const position = graph.getPositionFromIndexAsync(0);
+export const pick = graph.intersectAsync.bind(graph);

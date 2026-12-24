@@ -16,12 +16,29 @@ const bareThreeExternal = {
   },
 };
 
+// Ship a shared lazy module so every entry point loads the same Three.js
+// node implementation as the host renderer, only when requested.
+const webgpuExternal = {
+  name: 'webgpu-external',
+  setup(build) {
+    build.onResolve({ filter: /^\.\/webgpu\.mjs$/ }, ({ path }) => ({ path, external: true }));
+  },
+};
+
 async function build() {
   // Ensure build directory exists
   const buildDir = path.resolve(__dirname, '../build');
   if (!fs.existsSync(buildDir)) {
     fs.mkdirSync(buildDir);
   }
+
+  await es.build({
+    entryPoints: [path.resolve(__dirname, '../src/webgpu.mjs')],
+    bundle: true,
+    format: 'esm',
+    external: ['three'],
+    outfile: path.join(buildDir, 'webgpu.mjs'),
+  });
 
   // Build AssemblyScript WASM module first
   console.log('Building AssemblyScript WASM module...');
@@ -51,7 +68,7 @@ async function build() {
     entryPoints,
     bundle: true,
     platform: 'node',
-    plugins: [bareThreeExternal],
+    plugins: [webgpuExternal, bareThreeExternal],
     outfile: path.resolve(__dirname, '../build/fdg.umd.js'),
   });
 
@@ -59,6 +76,7 @@ async function build() {
     entryPoints,
     bundle: true,
     platform: 'neutral',
+    plugins: [webgpuExternal],
     external: ['three'],
     outfile: path.resolve(__dirname, '../build/fdg.module.js'),
   });
@@ -66,6 +84,7 @@ async function build() {
   await es.build({
     entryPoints,
     bundle: true,
+    plugins: [webgpuExternal],
     external: ['three'],
     outfile: path.resolve(__dirname, '../build/fdg.js'),
   });
@@ -95,7 +114,7 @@ async function build() {
           format === 'cjs'
             ? ['react', '@react-three/fiber']
             : ['three', 'react', '@react-three/fiber'],
-        plugins: format === 'cjs' ? [bareThreeExternal] : [],
+        plugins: format === 'cjs' ? [webgpuExternal, bareThreeExternal] : [webgpuExternal],
         outfile: path.resolve(__dirname, `../build/${component}.${extension}`),
       });
     }

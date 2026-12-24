@@ -56,7 +56,7 @@
   },
   "homepage": "https://github.com/jonobr1/force-directed-graph#readme",
   "peerDependencies": {
-    "three": ">=0.150.0",
+    "three": ">=0.180.0",
     "react": ">=18 <20",
     "@react-three/fiber": ">=8 <10"
   },
